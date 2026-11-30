@@ -4,6 +4,7 @@ import { LIVE_OK } from './production.js';
 import { qcBlockError, specOwner } from './qc.js';
 import { advanceBlockError } from './despatchLimits.js';
 import { approvalsForOrders, deskApprovalError } from './dispatchApproval.js';
+import { invoicesByLine, type InvoiceRef } from './documentChain.js';
 import { scopeClause } from '../middleware/scope.js';
 import type { AuthedRequest } from '../middleware/auth.js';
 
@@ -112,6 +113,18 @@ export interface ReadyLine {
   approved_note: string;
   /** Whose order it is, from `orders.spoc` — one of the six desk names. */
   spoc: string;
+  /** The order's own flag, never the customer's — a filter reads this. */
+  is_export: number;
+  /**
+   * The commercial invoices billing **this line**, by the chain's index rule.
+   *
+   * Per line rather than per order, which is the whole reason it goes through
+   * `invoicesByLine`: an invoice covering only the first line of a three-line
+   * order must not be named against the other two. Ordinarily empty on this
+   * queue and deliberately so — a certificate is wanted *before* dispatch, so
+   * a line with no invoice yet is the normal case rather than a gap.
+   */
+  invoices: InvoiceRef[];
   /** Whether *this* caller may release it; see `deskApprovalError`. */
   may_approve: boolean;
   /** The guard's own sentence, or null when the lorry may actually leave. */
@@ -170,7 +183,7 @@ const CANDIDATE_SQL = `
     LEFT JOIN products p ON p.id = oi.product_id
   )
   SELECT o.id AS order_id, o.number AS order_number, o.date AS order_date,
-         o.spoc AS spoc,
+         o.spoc AS spoc, o.is_export AS is_export,
          c.name AS customer_name,
          li.line, li.product_id, li.product_name, li.description, li.color, li.made_here,
          li.ordered,
@@ -240,7 +253,7 @@ export function readyLines(
      ORDER BY o.date DESC, o.id DESC, li.line`
   ).all(...scope.params, ...(opts.companyId ? [opts.companyId] : []), ...(opts.orderId ? [opts.orderId] : [])) as {
     order_id: number; order_number: string; order_date: string; customer_name: string | null;
-    spoc: string | null;
+    spoc: string | null; is_export: number;
     line: number; product_id: number | null; product_name: string | null;
     description: string; color: string; made_here: number;
     ordered: number; made: number; sent: number;
@@ -266,6 +279,9 @@ export function readyLines(
   const jobs = jobsByLine(orderIds);
   // What the sales desk has released, asked once for the whole queue.
   const approvals = approvalsForOrders(orderIds);
+  // And which invoices bill each line -- one statement for the whole queue,
+  // the N+1 this codebase keeps bounding.
+  const invoices = invoicesByLine(orderIds);
   // Per order, not per line: the money gate is a fact about the whole order,
   // and asking it once per line would run it five times for one answer. Asked
   // without any lines, so it reports the shortfall rather than whether these
@@ -348,6 +364,8 @@ export function readyLines(
       approved_at: approval?.at ?? '',
       approved_note: approval?.note ?? '',
       spoc,
+      is_export: Number(c.r.is_export) || 0,
+      invoices: invoices.get(`${c.r.order_id}:${c.r.line}`) ?? [],
       may_approve: !deskApprovalError(req, spoc),
       held,
       qc_hold: qcHold,
@@ -418,7 +436,38 @@ export function qcQueue(req: AuthedRequest): {
   uncertified: ReadyLine[];
   unspecified: UnspecifiedProduct[];
 } {
-  const all = readyLines(req).rows;
+  /*
+   * **Export or domestic, read off the order and never the customer**
+   * (2026-11-30, the client: *"In quality add export domestic filter"*).
+   *
+   * The customer record answers *who we invoice* rather than which book a
+   * deal is on — this desk sells to Africa through Dubai and Mauritius
+   * intermediaries registered in India, and their own customer import carried
+   * no country column at all — so the document's own flag is the only honest
+   * source. Under the same `export=1|0` key the order book, the Work Orders
+   * list and the despatch register already answer to, so a habit learned on
+   * one works here and a pasted link means one thing everywhere.
+   *
+   * Filtered **here rather than in `readyLines`**, which is shared with
+   * Logistics' queue, the dashboard card, the badges and the handoff mail:
+   * this is Quality's own question, and narrowing the shared rule would
+   * narrow all five.
+   *
+   * An unknown value is **ignored rather than refused**, so a stale or
+   * hand-typed link gives the whole queue instead of an empty one that reads
+   * as a fault.
+   */
+  /*
+   * `req.query?` and not `req.query.`: every route that reaches here hands
+   * over a real Express request, where the object always exists — but this is
+   * the only thing in this file that reads one at all, and a service that
+   * crashes on a request carrying nothing to say about its own optional
+   * filter is brittle for no gain. A caller with no query means no filter,
+   * which is exactly what an absent key already means.
+   */
+  const want = String(req.query?.export ?? '');
+  const all = readyLines(req).rows
+    .filter((r) => (want === '1' ? r.is_export === 1 : want === '0' ? r.is_export === 0 : true));
   const rows = all.filter((r) => r.qc_hold);
   const rest = all.filter((r) => !r.qc_hold);
 

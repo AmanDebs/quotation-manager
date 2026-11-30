@@ -860,6 +860,14 @@ export interface ReadyLine {
   approved_note: string;
   /** Whose order it is — `orders.spoc`, one of the six desk names. */
   spoc: string;
+  /** The order's own flag, never the customer's — what the export filter reads. */
+  is_export: number;
+  /**
+   * The commercial invoices billing **this line**, by the chain's index rule.
+   * Ordinarily empty: a certificate is wanted before dispatch, so a line with
+   * no invoice yet is the normal case rather than a gap.
+   */
+  invoices: { id: number; number: string }[];
   /** Whether this login may release it. The server's answer, not a copy. */
   may_approve: boolean;
   held: string | null;

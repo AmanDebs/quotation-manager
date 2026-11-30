@@ -263,6 +263,15 @@ function registerWhere(req: AuthedRequest) {
   if (req.query.from) { where.push('q.date >= ?'); params.push(String(req.query.from)); }
   if (req.query.to) { where.push('q.date <= ?'); params.push(String(req.query.to)); }
   if (req.query.shift) { where.push('q.shift = ?'); params.push(String(req.query.shift)); }
+  /*
+   * Export or domestic, from the order behind the job — the order's own flag
+   * and never the customer's, for the reason `qcQueue` records. One key
+   * across all three of this page's tabs, so the control means one thing
+   * wherever it is set; an unknown value is ignored rather than refused.
+   */
+  const trade = String(req.query.export ?? '');
+  if (trade === '1') where.push('o.is_export = 1');
+  if (trade === '0') where.push('o.is_export = 0');
   // The verdict is a filter like any other, and has to be one the *database*
   // can apply — see `RESULT_FAILED`. The three values are the three a check can
   // be: a failure, a clean sheet, or nothing measured at all.

@@ -300,3 +300,65 @@ export function lockError(
   return `This ${self} was converted into ${by.kind} ${by.number}, so it cannot be ${action}. `
     + `Delete that ${by.kind} first if it really has to change.`;
 }
+
+/** One commercial invoice billing a line, for a screen that wants to name it. */
+export interface InvoiceRef {
+  id: number;
+  number: string;
+}
+
+/**
+ * **Which commercial invoices bill each line of these orders**, keyed
+ * `${order_id}:${line}`.
+ *
+ * Asked once for a whole queue rather than per row — the N+1 this codebase
+ * keeps bounding — and it is the chain's own two rules rather than a third
+ * reading of them:
+ *
+ * - **Which order an invoice bills**: its own `order_id`, else backwards
+ *   through its proforma's back-pointer, the walk `dispatchProgress()` owns.
+ *   A **UNION of the two arms**, not a COALESCE, because an invoice whose two
+ *   links disagree really does bill both, and `UNION` (not ALL) collapses the
+ *   ordinary case where they agree. The same shape `billed_lines` uses in
+ *   `orderLines.ts`, and for the same reason.
+ * - **Which line of it**: by position. An invoice line at position *i* bills
+ *   the order line at position *i*, counted over **all** lines so a charge
+ *   keeps its slot and the goods after it still line up.
+ *
+ * Status is deliberately not filtered: a draft invoice is still an invoice
+ * somebody raised, and a screen asking *what paperwork is waiting on this* is
+ * worse off not knowing about it.
+ */
+export function invoicesByLine(orderIds: number[]): Map<string, InvoiceRef[]> {
+  const out = new Map<string, InvoiceRef[]>();
+  if (!orderIds.length) return out;
+  const marks = orderIds.map(() => '?').join(',');
+  const rows = db.prepare(
+    `WITH inv_order AS (
+       SELECT id, order_id FROM commercial_invoices WHERE order_id IN (${marks})
+       UNION
+       SELECT ci.id, pi.order_id
+         FROM commercial_invoices ci
+         JOIN proforma_invoices pi ON pi.id = ci.pi_id
+        WHERE pi.order_id IN (${marks})
+     ),
+     inv_lines AS (
+       SELECT ii.invoice_id,
+              ROW_NUMBER() OVER (PARTITION BY ii.invoice_id ORDER BY ii.sort_order, ii.id) - 1 AS pos
+         FROM invoice_items ii
+     )
+     SELECT DISTINCT io.order_id, il.pos AS line, ci.id, ci.number
+       FROM inv_lines il
+       JOIN inv_order io ON io.id = il.invoice_id
+       JOIN commercial_invoices ci ON ci.id = il.invoice_id
+      ORDER BY ci.date, ci.id`
+  ).all(...orderIds, ...orderIds) as
+    { order_id: number; line: number; id: number; number: string }[];
+  for (const r of rows) {
+    const key = `${r.order_id}:${r.line}`;
+    const list = out.get(key) ?? [];
+    list.push({ id: Number(r.id), number: String(r.number ?? '') });
+    out.set(key, list);
+  }
+  return out;
+}

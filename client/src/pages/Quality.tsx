@@ -6,7 +6,7 @@ import type {
 } from '../types';
 import {
   PageHeader, Card, Select, Input, Button, ErrorText, EmptyState, Pagination,
-  DownloadButton, SegmentedTabs, TH_CLASS,
+  DownloadButton, SegmentedTabs, ExportTabs, TH_CLASS,
 } from '../components/ui';
 import { useCan } from '../App';
 import type { ReadyLine, UnspecifiedProduct } from '../types';
@@ -84,6 +84,14 @@ function Certificates() {
   // Issued or withdrawn-and-kept — what somebody opening the register to
   // finish a draft is looking for.
   const [state, setState] = useUrlFilter('state');
+  /*
+   * Export or domestic. The control is drawn **once, on the page** rather
+   * than in this row: it is the one filter all three tabs share, and a
+   * control that moved or vanished as you changed tab would read as three
+   * different filters rather than one. Each tab reads the same key off the
+   * URL and sends it with its own query.
+   */
+  const [trade] = useUrlFilter('export');
 
   const query = new URLSearchParams();
   if (from) query.set('from', from);
@@ -91,6 +99,7 @@ function Certificates() {
   if (customer) query.set('customer_id', customer);
   if (shipped) query.set('shipped', shipped);
   if (state) query.set('state', state);
+  if (trade) query.set('export', trade);
 
   const list = usePagedList<CoaRow, CoaSummary>(
     ['coa-register', query.toString()],
@@ -326,6 +335,8 @@ function Register() {
   const [customer, setCustomer] = useUrlFilter('customer_id');
   const [product, setProduct] = useUrlFilter('product_id');
   const [result, setResult] = useUrlFilter('result');
+  // The page's own control; see the note in `Certificates`.
+  const [trade] = useUrlFilter('export');
 
   const query = new URLSearchParams();
   if (from) query.set('from', from);
@@ -333,6 +344,7 @@ function Register() {
   if (customer) query.set('customer_id', customer);
   if (product) query.set('product_id', product);
   if (result) query.set('result', result);
+  if (trade) query.set('export', trade);
 
   const list = usePagedList<QcCheckRow, QcRegisterSummary>(
     ['qc-register', query.toString()],
@@ -479,11 +491,15 @@ function Pending() {
   const navigate = useNavigate();
   const can = useCan();
   const mayInspect = can('qc', 'full');
+  // The page's own control; see the note in `Certificates`. The key is in the
+  // query key as well as the URL, or the tab would keep showing the last
+  // book's rows while the new one loaded.
+  const [trade] = useUrlFilter('export');
   const { data, isPending } = useQuery({
-    queryKey: ['qc-pending'],
+    queryKey: ['qc-pending', trade],
     queryFn: () => api.get<{
       rows: ReadyLine[]; uncertified: ReadyLine[]; unspecified: UnspecifiedProduct[]; pending: number;
-    }>('/api/work-orders/qc-pending'),
+    }>(`/api/work-orders/qc-pending${trade ? `?export=${trade}` : ''}`),
   });
   const rows = data?.rows ?? [];
   const uncertified = data?.uncertified ?? [];
@@ -506,6 +522,18 @@ function Pending() {
           <th className="pb-2 pr-3">Item</th>
           <th className="pb-2 pr-3">Colour</th>
           <th className="pb-2 pr-3">Job</th>
+          {/*
+            **The commercial invoice billing this line** (2026-11-30, the
+            client: *"Also add a column for commercial invoice number"*).
+
+            After Job, so the row reads along the chain it belongs to: the
+            order, what is being made, the instruction that made it, and the
+            document it will be billed on. Per **line**, not per order --
+            `invoicesByLine` matches by position -- so an invoice covering
+            only the first line of a three-line order is not named against
+            the other two.
+          */}
+          <th className="pb-2 pr-3">Invoice</th>
           <th className="pb-2 pr-3 text-right">Made</th>
           <th className="pb-2 pr-3 text-right">{kind === 'held' ? 'To ship' : 'Not certified'}</th>
           {mayInspect && <th className="pb-2" />}
@@ -543,6 +571,24 @@ function Pending() {
                 <span key={j.id}>
                   {i > 0 && <span className="text-slate-300"> · </span>}
                   <Link to={`/work-orders/${j.id}`} className="text-brand-600 hover:underline">{j.number}</Link>
+                </span>
+              ))}
+            </td>
+            {/*
+              The invoice billing this line, where one has been raised.
+
+              **An em-dash rather than a blank, and it is an absence rather
+              than a fault**: a certificate is wanted *before* dispatch, so a
+              line with no invoice yet is the ordinary case on this queue —
+              which is why the dash recedes rather than standing out. Two
+              invoices against one line is a part-billed line, and both are
+              named for the reason a split run names both its jobs.
+            */}
+            <td className="whitespace-nowrap py-2 pr-3">
+              {r.invoices.length === 0 ? <span className="text-slate-300">—</span> : r.invoices.map((inv, i) => (
+                <span key={inv.id}>
+                  {i > 0 && <span className="text-slate-300"> · </span>}
+                  <Link to={`/invoices/${inv.id}`} className="text-brand-600 hover:underline">{inv.number}</Link>
                 </span>
               ))}
             </td>
@@ -720,13 +766,32 @@ export default function QualityPage() {
    * still lands on it, so every link written before this does too.
    */
   const tab = view === 'coa' || view === 'inspections' ? view : 'pending';
+  /*
+   * **Export or domestic, one control for the whole page** (2026-11-30, the
+   * client: *"In quality add export domestic filter"*).
+   *
+   * Drawn here rather than in each tab's own filter row, and that is the
+   * decision worth stating: it is the one filter all three tabs share, so a
+   * control that moved position or disappeared as you changed tab would read
+   * as three different filters rather than one. Under the same `export=1|0`
+   * key the order book, the Work Orders list and the despatch register
+   * already answer to, so a link means one thing wherever it is pasted.
+   *
+   * The tabs above it are *views* of this page; this says which half of the
+   * book each of them reads, which is why it sits below them rather than
+   * among them.
+   */
+  const [trade, setTrade] = useUrlFilter('export');
   // Asked whichever tab is open, so the count on the quiet tab is still right
-  // — a tab that only counts once you are on it is a tab nobody opens.
+  // — a tab that only counts once you are on it is a tab nobody opens. It
+  // carries the filter for the same reason the summary over any list here
+  // does: a count describing a different set from the rows under it is worse
+  // than no count.
   const { data } = useQuery({
-    queryKey: ['qc-pending'],
+    queryKey: ['qc-pending', trade],
     queryFn: () => api.get<{
       rows: ReadyLine[]; uncertified: ReadyLine[]; unspecified: UnspecifiedProduct[]; pending: number;
-    }>('/api/work-orders/qc-pending'),
+    }>(`/api/work-orders/qc-pending${trade ? `?export=${trade}` : ''}`),
   });
   /*
    * **Everything the tab has to show, not only what is held** (2026-11-15).
@@ -770,6 +835,9 @@ export default function QualityPage() {
             { key: 'inspections', label: 'History' },
           ]}
         />
+      </div>
+      <div className="mb-3">
+        <ExportTabs value={trade} onChange={setTrade} />
       </div>
       {tab === 'coa' ? <Certificates /> : tab === 'inspections' ? <Register /> : <Pending />}
     </div>

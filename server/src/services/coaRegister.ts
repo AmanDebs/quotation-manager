@@ -150,6 +150,20 @@ export function coaWhere(req: AuthedRequest) {
   if (req.query.from) { where.push('b.coa_date >= ?'); params.push(String(req.query.from)); }
   if (req.query.to) { where.push('b.coa_date <= ?'); params.push(String(req.query.to)); }
   /*
+   * Export or domestic, from the **order behind the lot** — the batch's job
+   * names the order, and `coaSql` already joins it, so this is one clause.
+   *
+   * The order's own flag, never the customer's: this desk sells abroad
+   * through intermediaries registered in India, so the customer record
+   * answers a different question. A WHERE on the lot is safe for the reason
+   * `state` records — every lot under one number is on one order, which
+   * `coaGroupError` refuses to let be otherwise — and an unknown value is
+   * ignored rather than refused, so a stale link gives the whole register.
+   */
+  const trade = String(req.query.export ?? '');
+  if (trade === '1') where.push('o.is_export = 1');
+  if (trade === '0') where.push('o.is_export = 0');
+  /*
    * Shipped or not — the one thing about a certificate that changes after it
    * is issued, and the reason somebody opens this list.
    *
