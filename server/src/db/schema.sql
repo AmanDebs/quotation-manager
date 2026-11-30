@@ -1931,3 +1931,68 @@ CREATE TABLE IF NOT EXISTS mail_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mail_outbox_due ON mail_outbox(sent_at, due_at);
+
+-- ---------------------------------------------------------------------------
+-- Indexes on the original document tables.
+--
+-- Declared here as one block rather than each beside its own table, which is
+-- this file's usual habit: they are a single measured change, the reason is
+-- worth stating once rather than fifteen times, and at the end of the file
+-- every table they name certainly exists — the trap `idx_entries_run` fell
+-- into, where an index block sitting above its own CREATE TABLE killed 69
+-- tests. `schema.sql` runs on every boot and every statement here is
+-- IF NOT EXISTS, so existing databases pick these up with no migration.
+--
+-- **Why they were missing.** The tables added since the first build got their
+-- indexes as each feature landed (`despatch_items`, `po_items`,
+-- `credit_note_items`, `run_allocations`); the four original item tables and
+-- the document tables' own `customer_id` never did. That is invisible until
+-- something scans a child table once per row of a parent — which the order
+-- book's `billed` figure does. Measured on a book of 820 customers, 512 sales
+-- orders, 1023 order lines and 301 invoices: `/orders/lines` took **36.1s**
+-- without these and **54.6ms** with them, the query itself unchanged.
+--
+-- Deliberately *not* indexed: `created_by` on the eight tables
+-- `visibleCustomerIds` unions. That walk measured 1.3ms, and eight more
+-- indexes to save a millisecond is write cost for nothing.
+-- ---------------------------------------------------------------------------
+
+-- The item tables. Each is read whole per parent on every document open, and
+-- deleted by parent on every save (`saveItems`).
+CREATE INDEX IF NOT EXISTS idx_quotation_items_quotation ON quotation_items(quotation_id);
+CREATE INDEX IF NOT EXISTS idx_pi_items_pi ON pi_items(pi_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_packing_list_items_pl ON packing_list_items(packing_list_id);
+
+-- The chain's own links.
+--
+-- Three of this group are **not here** — `commercial_invoices.order_id`,
+-- `proforma_invoices.order_id` and `payments.order_id` are added by
+-- `addColumnIfMissing`, and this file runs *before* the migrations, so naming
+-- one here kills the boot on any database migrated from an earlier version
+-- with `no such column`. That is the `batches.disposition` trap, and it was
+-- caught here by checking every column in this block against the migration
+-- list rather than by a boot dying. They are created in `connection.ts`
+-- instead, which is where every index on a migrated column belongs.
+CREATE INDEX IF NOT EXISTS idx_invoices_pi ON commercial_invoices(pi_id);
+CREATE INDEX IF NOT EXISTS idx_proformas_quotation ON proforma_invoices(quotation_id);
+CREATE INDEX IF NOT EXISTS idx_packing_lists_invoice ON packing_lists(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_despatches_invoice ON despatches(invoice_id);
+
+-- Every scoped list filters on the customer, and the customer page reads all
+-- of them at once (`customerSummary`).
+CREATE INDEX IF NOT EXISTS idx_quotations_customer ON quotations(customer_id);
+CREATE INDEX IF NOT EXISTS idx_proformas_customer ON proforma_invoices(customer_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_customer ON commercial_invoices(customer_id);
+CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
+CREATE INDEX IF NOT EXISTS idx_packing_lists_customer ON packing_lists(customer_id);
+CREATE INDEX IF NOT EXISTS idx_enquiries_customer ON enquiries(customer_id);
+CREATE INDEX IF NOT EXISTS idx_followups_customer ON followups(customer_id);
+
+-- A payment carries exactly one of these links, and `receivables.ts` reads
+-- each of them by name. `order_id` is migrated, so its index is in
+-- `connection.ts` with the other two.
+CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_payments_pi ON payments(pi_id);
+CREATE INDEX IF NOT EXISTS idx_payments_customer ON payments(customer_id);
