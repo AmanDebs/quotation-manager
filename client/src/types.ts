@@ -1703,8 +1703,13 @@ export interface Invoice {
   approved_at?: string; approval_note?: string;
   approved_by_name?: string | null; created_by_name?: string | null;
   column_config?: ColumnConfig;
-  /** The paired packing list, created and kept in sync with this invoice. */
-  packing?: PackingList;
+  /**
+   * The packing lists, created and kept in sync with this invoice — **one per
+   * container** since 2026-12-01, where there was exactly one until then.
+   * Ordered as the containers were added, which is the order their numbers
+   * were drawn in.
+   */
+  packing_lists?: PackingList[];
   /** What is still missing before approval — see `DocumentFinding`. */
   checks?: DocumentFinding[];
   /**
@@ -1785,6 +1790,15 @@ export interface CreditNote {
 
 export interface PackingListItem {
   id?: number; description: string; hsn_code?: string; qty: number | null; unit: string;
+  /**
+   * How much of this line is in **this container** — in whatever unit the
+   * line's own Quantity column prints (pieces on a piece basis, kilos on a
+   * weight one, boxes on a box one). `null` is silence, and the rule over it
+   * is per list: a list where no row states one prints every line at the
+   * invoice's own quantity, which is every list raised before 2026-12-01.
+   * `server/src/services/packing.ts` is the authority.
+   */
+  packed_qty?: number | null;
   packages: string; dimensions: string; gross_weight: number; net_weight: number;
   custom1?: string; custom2?: string; custom3?: string;
 }
@@ -1792,7 +1806,7 @@ export interface PackingListItem {
 export interface PackingList {
   id: number; number: string; date: string; invoice_id: number | null; customer_id: number; company_id?: number;
   shipping_marks: string; lot_no: string; remarks: string;
-  /** The container the whole list travelled in; mandatory on an export (2026-09-20). */
+  /** The container this list travelled in; mandatory on an export (2026-09-20). */
   container_no?: string;
   /** The Invoice Reference block as typed; blank prints the invoice's own number, date and P.I. */
   invoice_reference?: string;

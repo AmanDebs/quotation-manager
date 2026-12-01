@@ -26,6 +26,14 @@ export const piecesPerBillingUnitOf = (
     ? (Number(it.pcs_per_pack) || null)
     : PIECES_PER_BILLING_UNIT[it.unit ?? ''] ?? null);
 
+/**
+ * True when the basis is a piece count the *unit alone* settles — the client's
+ * copy of `isPieceBasis` in `server/src/services/totals.ts`, which is the
+ * authority. **Not `box`**, whose divisor is the line's own pack size.
+ */
+export const isPieceBasis = (unit: string | undefined | null): boolean =>
+  PIECES_PER_BILLING_UNIT[unit ?? ''] != null;
+
 export function piecesOrdered(it: { qty?: number | null; unit?: string | null; total_pcs?: number | null }): number | null {
   if (it.total_pcs != null) return Number(it.total_pcs) || 0;
   const per = PIECES_PER_BILLING_UNIT[it.unit ?? ''];

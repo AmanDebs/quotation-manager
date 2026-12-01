@@ -545,6 +545,41 @@ describe('an export packing list names its container', () => {
     list(id, '');
     assert.ok(!(incompleteError('commercial_invoices', id) ?? '').includes('container'));
   });
+  /*
+   * An invoice has a list per container since 2026-12-01, so the rule is
+   * asked of each — and it names the ones that are blank, which with three
+   * containers is the difference between a finding somebody can act on and
+   * one that says *the packing list* about three of them. The Line 2, 4 shape
+   * the colour rule already uses.
+   */
+  const named = (invId: number, number: string, container: string) => db.prepare(
+    `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id, container_no) VALUES (?, '2026-12-01', ?, 1, 1, ?)`
+  ).run(number, invId, container);
+  test('every container is asked, and the blank ones are named', () => {
+    const id = finishedExport();
+    named(id, 'PL/MC/001', 'BOX1');
+    named(id, 'PL/MC/002', '');
+    named(id, 'PL/MC/003', '   ');
+    assert.equal(
+      incompleteError('commercial_invoices', id),
+      'This invoice is not finished: Packing list PL/MC/002, PL/MC/003 have no container number.',
+    );
+  });
+  test('one of several is named on its own, in the singular', () => {
+    const id = finishedExport();
+    named(id, 'PL/MC/004', 'BOX1');
+    named(id, 'PL/MC/005', '');
+    assert.equal(
+      incompleteError('commercial_invoices', id),
+      'This invoice is not finished: Packing list PL/MC/005 has no container number.',
+    );
+  });
+  test('and every container stating one clears it', () => {
+    const id = finishedExport();
+    named(id, 'PL/MC/006', 'BOX1');
+    named(id, 'PL/MC/007', 'BOX2');
+    assert.equal(incompleteError('commercial_invoices', id), null);
+  });
 });
 
 describe('the sales order mandatory fields', () => {

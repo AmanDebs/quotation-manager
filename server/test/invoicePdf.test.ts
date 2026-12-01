@@ -1,7 +1,7 @@
 import './helpers/scratch.js';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPackingListPdf, buildInvoicePdf, buildProformaPdf } from '../src/services/pdf.js';
+import { buildPackingListPdf, buildInvoicePdf, buildInvoiceWithPackingPdf, buildProformaPdf } from '../src/services/pdf.js';
 import { db } from '../src/db/connection.js';
 import { makeCustomer, makeInvoice, makePayment, makeProforma } from './helpers/factory.js';
 
@@ -129,6 +129,143 @@ describe('the packing list runs description, colour, HSN, boxes, quantity, thous
                 VALUES (?, 'Caps', 100, 'per 1000', '63 ctn', 1), (?, 'Handles', 50, 'per 1000', '2 PALLETS', 2), (?, 'Loose', 1, 'per 1000', 'loose', 3)`).run(pl, pl, pl);
     const total = rows(pl).at(-1)!;
     assert.equal(total[4], '177 CTN\n2 PALLETS');
+  });
+});
+
+describe('a container’s list carries only what is in that container', () => {
+  /*
+   * One list per container (2026-12-01, the client: *"The packing list should
+   * be container wise, for example a order can go in different containers, so
+   * every container will have a different packing list"*), and of the two
+   * shapes offered they chose that each list carries **only what is in it**.
+   *
+   * The rule is per list, not per row: a list where **no** row states a
+   * packed quantity prints every goods line at the invoice's own quantity —
+   * which is every list raised before the column existed, and every
+   * single-container shipment nobody fills it in for. The first case here is
+   * that one, because it is the one that must not move.
+   */
+  function twoLineInvoice(): number {
+    const invId = makeInvoice({ customerId: cust, currency: 'USD', total: 3000 });
+    db.prepare("UPDATE commercial_invoices SET is_export = 1 WHERE id = ?").run(invId);
+    addItem(invId, { description: 'Preform', qty: 100, unit: 'per 1000', unit_price: 20, amount: 2000, total_pcs: 100000, sort_order: 0 });
+    addItem(invId, { description: 'Cap', qty: 50, unit: 'per 1000', unit_price: 20, amount: 1000, total_pcs: 50000, sort_order: 1 });
+    return invId;
+  }
+  function list(invId: number, number: string, packed: (number | null)[]): number {
+    const pl = Number((db.prepare(
+      `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id, container_no)
+       VALUES (?, '2026-12-01', ?, ?, 1, ?) RETURNING id`
+    ).get(number, invId, cust, `BOX${number.slice(-1)}`) as { id: number }).id);
+    packed.forEach((v, i) => db.prepare(
+      `INSERT INTO packing_list_items (packing_list_id, description, qty, unit, packed_qty, packages, sort_order)
+       VALUES (?, ?, ?, 'per 1000', ?, '10 CTN', ?)`
+    ).run(pl, i === 0 ? 'Preform' : 'Cap', i === 0 ? 100 : 50, v, i));
+    return pl;
+  }
+  function rows(pl: number): string[][] {
+    const content = buildPackingListPdf(pl).content as Node[];
+    const t = content.filter((n) => n && typeof n === 'object' && n.table)
+      .find((t) => t.table.body.some((row: any[]) => row.some((c) => /Description of Goods/.test(cellText(c)))));
+    assert.ok(t, 'no items table');
+    return t.table.body.map((row: any[]) => row.map(cellText));
+  }
+  /*
+   * By heading rather than by index: `itemsTable` drops a column no line
+   * carries data for, so these fixtures state no colour and no HSN and the
+   * quantity does not sit where it does on a fuller list.
+   */
+  const col = (body: string[][], label: string) => {
+    const i = body[0].findIndex((h) => h.replace(/\s+/g, ' ') === label);
+    assert.ok(i >= 0, `no ${label} column`);
+    return i;
+  };
+
+  test('a list stating nothing prints every line at the invoice’s own quantity', () => {
+    const inv = twoLineInvoice();
+    const pl = list(inv, 'PL/CW/001', [null, null]);
+    const body = rows(pl);
+    assert.equal(body.length, 4, 'header, two lines, total');
+    const q = col(body, 'Quantity');
+    assert.deepEqual(body.slice(1, 3).map((r) => r[col(body, 'Description of Goods')]), ['Preform', 'Cap']);
+    assert.equal(body[1][q], '1,00,000 Pcs');
+    assert.equal(body[2][q], '50,000 Pcs');
+  });
+
+  test('a container’s own list prints its stated figures, and the total is that container’s', () => {
+    const inv = twoLineInvoice();
+    const pl = list(inv, 'PL/CW/002', [40000, 20000]);
+    const body = rows(pl);
+    const q = col(body, 'Quantity');
+    assert.equal(body[1][q], '40,000 Pcs');
+    assert.equal(body[2][q], '20,000 Pcs');
+    // Thousands follow the stated figure, being derived from the same pieces.
+    assert.equal(body[1][col(body, 'Qty in Thousand Pcs')], '40');
+    assert.equal(body.at(-1)![q], '60,000');
+  });
+
+  test('and a line with nothing in this container is not on its paper', () => {
+    const inv = twoLineInvoice();
+    const pl = list(inv, 'PL/CW/003', [40000, null]);
+    const body = rows(pl);
+    assert.equal(body.length, 3, 'header, the one line, total');
+    assert.deepEqual(body.slice(1, 2).map((r) => r[col(body, 'Description of Goods')]), ['Preform']);
+    assert.ok(!body.some((r) => r.includes('Cap')), 'the Cap line is in the other container');
+  });
+
+  /*
+   * A container added and not yet filled in states 0 on every line, so that
+   * its silence does not claim the whole shipment. A stated 0 holds none of
+   * the line, so it is not on that container's paper either.
+   */
+  test('a line stated at zero is not on this container’s paper', () => {
+    const inv = twoLineInvoice();
+    const pl = list(inv, 'PL/CW/007', [40000, 0]);
+    const body = rows(pl);
+    assert.equal(body.length, 3, 'header, the one line it holds, total');
+    assert.ok(!body.some((r) => r.includes('Cap')));
+  });
+
+  test('a weight-billed line states its own unit', () => {
+    const invId = makeInvoice({ customerId: cust, currency: 'USD', total: 500 });
+    db.prepare("UPDATE commercial_invoices SET is_export = 1 WHERE id = ?").run(invId);
+    addItem(invId, { description: 'Resin', qty: 2.4, unit: 'tonne', unit_price: 200, amount: 480 });
+    const pl = Number((db.prepare(
+      `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id, container_no)
+       VALUES ('PL/CW/004', '2026-12-01', ?, ?, 1, 'BOX9') RETURNING id`
+    ).get(invId, cust) as { id: number }).id);
+    db.prepare(
+      `INSERT INTO packing_list_items (packing_list_id, description, qty, unit, packed_qty, sort_order)
+       VALUES (?, 'Resin', 2.4, 'tonne', 1.4, 0)`
+    ).run(pl);
+    const body = rows(pl);
+    assert.equal(body[1][col(body, 'Quantity')], '1.4 tonne');
+  });
+
+  /*
+   * The combined file holds **every** container's list, each on its own page
+   * — the client's own choice of the three shapes offered, this being the
+   * file that gets emailed to the buyer. An invoice with no list at all is
+   * still the invoice alone, never an invoice followed by a page saying
+   * nothing, which is the rule that builder has always had.
+   */
+  test('the invoice-and-packing file holds one list per container', () => {
+    const inv = twoLineInvoice();
+    list(inv, 'PL/CW/005', [40000, null]);
+    list(inv, 'PL/CW/006', [60000, 50000]);
+    const content = buildInvoiceWithPackingPdf(inv).content as Node[];
+    const titles = content.filter((n) => n && typeof n === 'object' && /PACKING LIST/.test(cellText(n)));
+    assert.equal(titles.length, 2, 'a title per container');
+    const breaks = content.filter((n) => n && typeof n === 'object' && n.pageBreak === 'after');
+    assert.equal(breaks.length, 2, 'each list starts a fresh page');
+    const text = JSON.stringify(content);
+    assert.ok(text.includes('PL/CW/005') && text.includes('PL/CW/006'));
+  });
+
+  test('and an invoice with no packing list at all is still the invoice alone', () => {
+    const inv = twoLineInvoice();
+    const content = buildInvoiceWithPackingPdf(inv).content as Node[];
+    assert.ok(!content.some((n) => n && typeof n === 'object' && /PACKING LIST/.test(cellText(n))));
   });
 });
 

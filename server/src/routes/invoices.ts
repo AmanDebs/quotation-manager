@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { db, transaction } from '../db/connection.js';
 import { nextNumber, exportChangeError, numberInUseError } from '../services/numbering.js';
+import { packedLimitError, packedRowsByList, billedLinesOf, type PackedSet } from '../services/packing.js';
 import { exportOnlyInvoice } from '../services/permissions.js';
 import { clampDiscountFlat, clampDiscountPct, computeTotals, round2, type LineItemInput } from '../services/totals.js';
 import { allows, type AuthedRequest } from '../middleware/auth.js';
@@ -183,123 +184,245 @@ function getFull(id: number, req?: AuthedRequest) {
   // nothing. Carried so the page can say so rather than silently under-reporting.
   inv.currency_mismatch = money.currency_mismatch;
 
-  // The paired packing list travels with the invoice everywhere.
-  const pl = db.prepare('SELECT * FROM packing_lists WHERE invoice_id = ?').get(id) as Record<string, unknown> | undefined;
-  if (pl) {
+  /*
+   * The packing lists travel with the invoice everywhere — **one per
+   * container** since 2026-12-01, where there was exactly one until then, so
+   * this is a list rather than an object and the compiler names every reader.
+   * Ordered by id, which is the order the containers were added and therefore
+   * the order their numbers were drawn in.
+   */
+  const pls = db.prepare('SELECT * FROM packing_lists WHERE invoice_id = ? ORDER BY id').all(id) as Record<string, unknown>[];
+  inv.packing_lists = pls.map((pl) => {
     const plItems = db.prepare('SELECT * FROM packing_list_items WHERE packing_list_id = ? ORDER BY sort_order, id').all(Number(pl.id)) as
       { gross_weight: number; net_weight: number }[];
-    inv.packing = {
+    return {
       ...pl,
       column_config: JSON.parse(String(pl.column_config || '{}')),
       items: plItems,
       total_gross: round2(plItems.reduce((s, it) => s + (it.gross_weight || 0), 0)),
       total_net: round2(plItems.reduce((s, it) => s + (it.net_weight || 0), 0)),
     };
-  }
+  });
   return inv;
 }
 
-interface PackingInput {
+interface PackingListInput {
+  /**
+   * The list this entry is. Absent means a **new container** — a number is
+   * drawn from the series for it, which is the client's own choice of the
+   * three numbering shapes offered (2026-12-01): each container's list is
+   * independently identifiable, and the per-company unique index on `number`
+   * is satisfied untouched.
+   */
+  id?: number;
   number?: string;
   date?: string;
   shipping_marks?: string;
   remarks?: string;
   column_config?: unknown;
-  /** The container the whole list travelled in; mandatory on an export (2026-09-20). */
+  /** The container this list travelled in; mandatory on an export (2026-09-20). */
   container_no?: string;
   /** The Invoice Reference block as typed; blank prints the derived one. */
   invoice_reference?: string;
   /** How it travelled, as the customs grid states it; blank prints the invoice's method of despatch. */
   shipment_type?: string;
-  items?: {
-    packages?: string; dimensions?: string; gross_weight?: number; net_weight?: number;
-    custom1?: string; custom2?: string; custom3?: string;
-  }[];
+  items?: PackingRowInput[];
 }
 
+/** The packing values of one line; everything else on the row is the invoice's. */
+interface PackingRowInput {
+  /** How much of this line is in this container — see `services/packing.ts`. */
+  packed_qty?: number | null;
+  packages?: string; dimensions?: string; gross_weight?: number; net_weight?: number;
+  custom1?: string; custom2?: string; custom3?: string;
+}
+
+/** The lists a body is asking for, or `undefined` where it says nothing about packing. */
+const packingBody = (body: Record<string, unknown>): PackingListInput[] | undefined =>
+  (Array.isArray(body.packing_lists) ? (body.packing_lists as PackingListInput[]) : undefined);
+
 /**
- * A commercial invoice and its packing list are one act of work: they describe
- * the same shipment and always travel together. The invoice owns the packing
- * list — it is created on first save and its line items are always derived from
- * the invoice's items, so the two documents can never disagree about what is
- * being shipped. Only the packing-specific values (cartons, dimensions,
- * weights) come from the client.
+ * A commercial invoice and its packing lists are one act of work: they
+ * describe the same shipment and always travel together. The invoice owns
+ * them — the first is created on first save, and every list's line items are
+ * always derived from the invoice's, so the two documents can never disagree
+ * about what is being shipped. Only the packing-specific values (cartons,
+ * dimensions, weights, and since 2026-12-01 how much of each line is in this
+ * container) come from the client.
+ *
+ * **One list per container** (2026-12-01, the client: *"The packing list
+ * should be container wise, for example a order can go in different
+ * containers, so every container will have a different packing list"*). The
+ * set is the body's: a list carrying an `id` is updated, one without is a new
+ * container and draws its own number, and **a list on file the body no longer
+ * names is deleted** — the same contract the line items have, and what the
+ * card's *remove this container* presses. The card sends the whole set.
+ *
+ * A save that says nothing at all about packing leaves every header exactly as
+ * it is and still rewrites the lines from the invoice's, which is what keeps
+ * the pair in step when the invoice's own items change.
  */
-function syncPackingList(invoiceId: number, userId: number, packing: PackingInput | undefined) {
+function syncPackingLists(invoiceId: number, userId: number, lists: PackingListInput[] | undefined) {
   const inv = db.prepare('SELECT * FROM commercial_invoices WHERE id = ?').get(invoiceId) as Record<string, unknown>;
-  let pl = db.prepare('SELECT * FROM packing_lists WHERE invoice_id = ?').get(invoiceId) as Record<string, unknown> | undefined;
+  const onFile = db.prepare('SELECT * FROM packing_lists WHERE invoice_id = ? ORDER BY id').all(invoiceId) as Record<string, unknown>[];
 
-  if (!pl) {
-    // The packing list is the invoice's other half, so it is issued by the
-    // same company and numbered from that company's series.
-    const plCompanyId = Number(inv.company_id) || resolveCompanyId(null, Number(inv.customer_id));
-    // Dated with the invoice it belongs to, so it is numbered in that year too.
-    const number = nextNumber('packing_list', { companyId: plCompanyId, date: String(packing?.date ?? inv.date ?? '') });
-    const info = db.prepare(
-      `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id, shipping_marks, lot_no, remarks, container_no, invoice_reference, shipment_type, created_by, column_config)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      packing?.number || number,
-      String(packing?.date ?? inv.date),
-      invoiceId,
-      Number(inv.customer_id),
-      plCompanyId,
-      String(packing?.shipping_marks ?? ''),
-      String(inv.lot_no ?? ''),
-      String(packing?.remarks ?? ''),
-      String(packing?.container_no ?? '').trim(),
-      String(packing?.invoice_reference ?? '').trim(),
-      String(packing?.shipment_type ?? '').trim(),
-      userId,
-      JSON.stringify(packing?.column_config ?? {})
-    );
-    pl = { id: Number(info.lastInsertRowid) };
-  } else {
-    db.prepare(
-      `UPDATE packing_lists SET number = ?, date = ?, customer_id = ?, shipping_marks = ?, lot_no = ?, remarks = ?, container_no = ?, invoice_reference = ?, shipment_type = ?, column_config = ? WHERE id = ?`
-    ).run(
-      /*
-       * **A blank keeps the issued number.** `?? pl.number` catches a key the
-       * body never sent and not one sent empty — harmless only while nothing
-       * could type into the box, and the client asked for that box on
-       * 2026-11-03. A packing list saved with no number at all is a document
-       * nobody can quote, so a cleared box falls back the way the invoice's
-       * and the proforma's own numbers do.
-       */
-      String(packing?.number ?? '').trim() || String(pl.number),
-      String(packing?.date ?? pl.date),
-      Number(inv.customer_id),
-      String(packing?.shipping_marks ?? pl.shipping_marks ?? ''),
-      String(inv.lot_no ?? ''),
-      String(packing?.remarks ?? pl.remarks ?? ''),
-      String(packing?.container_no ?? pl.container_no ?? '').trim(),
-      String(packing?.invoice_reference ?? pl.invoice_reference ?? '').trim(),
-      // A field omitted is left alone and one sent blank clears it, which puts
-      // the document back on the invoice's method of despatch -- a real answer
-      // rather than a loss, so this is `??` and not the number's `|| stored`.
-      String(packing?.shipment_type ?? pl.shipment_type ?? '').trim(),
-      JSON.stringify(packing?.column_config ?? JSON.parse(String(pl.column_config || '{}'))),
-      Number(pl.id)
-    );
-  }
+  /*
+   * Nothing said about packing: keep the lists there are, and give an invoice
+   * with none its first one — the pair has worked that way since it was
+   * written. An empty entry per list is what makes the header fields below
+   * fall back to the stored value one by one.
+   */
+  const wanted: PackingListInput[] = lists ?? (onFile.length ? onFile.map((pl) => ({ id: Number(pl.id) })) : [{}]);
 
-  const plId = Number(pl.id);
   const invItems = db.prepare(
     'SELECT description, hsn_code, qty, unit, is_charge FROM invoice_items WHERE invoice_id = ? ORDER BY sort_order, id'
   ).all(invoiceId) as { description: string; hsn_code: string; qty: number | null; unit: string; is_charge: number }[];
-
-  db.prepare('DELETE FROM packing_list_items WHERE packing_list_id = ?').run(plId);
   const ins = db.prepare(
-    `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packages, dimensions, gross_weight, net_weight, is_charge, custom1, custom2, custom3, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packed_qty, packages, dimensions, gross_weight, net_weight, is_charge, custom1, custom2, custom3, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
-  invItems.forEach((it, i) => {
-    const p = packing?.items?.[i] ?? {};
-    ins.run(plId, it.description, it.hsn_code ?? '', it.qty ?? null, it.unit ?? 'unit',
-      String(p.packages ?? ''), String(p.dimensions ?? ''), Number(p.gross_weight ?? 0), Number(p.net_weight ?? 0),
-      it.is_charge ? 1 : 0,
-      String(p.custom1 ?? ''), String(p.custom2 ?? ''), String(p.custom3 ?? ''), i);
-  });
+
+  const kept = new Set<number>();
+  for (const want of wanted) {
+    const existing = want.id ? onFile.find((pl) => Number(pl.id) === Number(want.id)) : undefined;
+    let plId: number;
+    if (!existing) {
+      // A packing list is the invoice's other half, so it is issued by the
+      // same company and numbered from that company's series.
+      const plCompanyId = Number(inv.company_id) || resolveCompanyId(null, Number(inv.customer_id));
+      // Dated with the invoice it belongs to, so it is numbered in that year too.
+      const number = nextNumber('packing_list', { companyId: plCompanyId, date: String(want.date ?? inv.date ?? '') });
+      const info = db.prepare(
+        `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id, shipping_marks, lot_no, remarks, container_no, invoice_reference, shipment_type, created_by, column_config)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        want.number || number,
+        String(want.date ?? inv.date),
+        invoiceId,
+        Number(inv.customer_id),
+        plCompanyId,
+        String(want.shipping_marks ?? ''),
+        String(inv.lot_no ?? ''),
+        String(want.remarks ?? ''),
+        String(want.container_no ?? '').trim(),
+        String(want.invoice_reference ?? '').trim(),
+        String(want.shipment_type ?? '').trim(),
+        userId,
+        JSON.stringify(want.column_config ?? {})
+      );
+      plId = Number(info.lastInsertRowid);
+    } else {
+      plId = Number(existing.id);
+      db.prepare(
+        `UPDATE packing_lists SET number = ?, date = ?, customer_id = ?, shipping_marks = ?, lot_no = ?, remarks = ?, container_no = ?, invoice_reference = ?, shipment_type = ?, column_config = ? WHERE id = ?`
+      ).run(
+        /*
+         * **A blank keeps the issued number.** `?? existing.number` catches a
+         * key the body never sent and not one sent empty — harmless only
+         * while nothing could type into the box, and the client asked for
+         * that box on 2026-11-03. A packing list saved with no number at all
+         * is a document nobody can quote, so a cleared box falls back the way
+         * the invoice's and the proforma's own numbers do.
+         */
+        String(want.number ?? '').trim() || String(existing.number),
+        String(want.date ?? existing.date),
+        Number(inv.customer_id),
+        String(want.shipping_marks ?? existing.shipping_marks ?? ''),
+        String(inv.lot_no ?? ''),
+        String(want.remarks ?? existing.remarks ?? ''),
+        String(want.container_no ?? existing.container_no ?? '').trim(),
+        String(want.invoice_reference ?? existing.invoice_reference ?? '').trim(),
+        // A field omitted is left alone and one sent blank clears it, which puts
+        // the document back on the invoice's method of despatch -- a real answer
+        // rather than a loss, so this is `??` and not the number's `|| stored`.
+        String(want.shipment_type ?? existing.shipment_type ?? '').trim(),
+        JSON.stringify(want.column_config ?? JSON.parse(String(existing.column_config || '{}'))),
+        plId
+      );
+    }
+    kept.add(plId);
+
+    /*
+     * The lines are rewritten from the invoice's, as they always have been.
+     * What changed is the fallback: a list whose `items` the body does not
+     * send keeps the packing values it already had, **by position**, rather
+     * than being blanked — the `batch_ids` contract that a field omitted is
+     * left alone. Before this an API save that said nothing about packing
+     * wiped every weight on the list, which was unreachable from the form and
+     * wrong all the same.
+     */
+    const prev = db.prepare('SELECT * FROM packing_list_items WHERE packing_list_id = ? ORDER BY sort_order, id').all(plId) as Record<string, unknown>[];
+    db.prepare('DELETE FROM packing_list_items WHERE packing_list_id = ?').run(plId);
+    invItems.forEach((it, i) => {
+      const p: PackingRowInput = (want.items ? want.items[i] : (prev[i] as PackingRowInput)) ?? {};
+      ins.run(plId, it.description, it.hsn_code ?? '', it.qty ?? null, it.unit ?? 'unit',
+        packedValue(p.packed_qty),
+        String(p.packages ?? ''), String(p.dimensions ?? ''), Number(p.gross_weight ?? 0), Number(p.net_weight ?? 0),
+        it.is_charge ? 1 : 0,
+        String(p.custom1 ?? ''), String(p.custom2 ?? ''), String(p.custom3 ?? ''), i);
+    });
+  }
+
+  // A container the body no longer names has gone. The lines go with it; the
+  // number it held is spent, as every issued number here is.
+  for (const pl of onFile) {
+    if (kept.has(Number(pl.id))) continue;
+    db.prepare('DELETE FROM packing_list_items WHERE packing_list_id = ?').run(Number(pl.id));
+    db.prepare('DELETE FROM packing_lists WHERE id = ?').run(Number(pl.id));
+  }
+}
+
+/** A stated packed quantity, or NULL for silence — which is what the rule reads. */
+const packedValue = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+/**
+ * The refusal a set of containers can earn over its numbers, asked **before**
+ * the transaction so nothing is half written and the sentence names the list
+ * somebody has to go and look at.
+ *
+ * `numberInUseError` is asked per list because each carries its own number
+ * now, and the body is checked against **itself** as well as against the
+ * table: two new containers typed to the same number would otherwise reach
+ * the unique index, which refuses them with a sentence about a document that
+ * does not exist yet.
+ */
+function packingNumberError(req: AuthedRequest, invoiceId: number, companyId: number, lists: PackingListInput[] | undefined): string | null {
+  if (!lists) return null;
+  const onFile = db.prepare('SELECT id, company_id FROM packing_lists WHERE invoice_id = ?').all(invoiceId) as
+    { id: number; company_id: number }[];
+  const typed = lists.map((w) => String(w.number ?? '').trim()).filter(Boolean).map((n) => n.toLowerCase());
+  if (new Set(typed).size !== typed.length) {
+    return 'Two containers on this invoice cannot carry the same packing list number.';
+  }
+  for (const want of lists) {
+    const row = want.id ? onFile.find((p) => Number(p.id) === Number(want.id)) : undefined;
+    const taken = numberInUseError(
+      req, 'packing_lists', Number(row?.company_id ?? companyId), String(want.number ?? ''), row?.id,
+    );
+    if (taken) return taken;
+  }
+  return null;
+}
+
+/**
+ * The packed quantities this save intends, over every list the invoice will
+ * have — the whole set, which is what `packedLimitError` is written to take.
+ * A list whose `items` the body does not send keeps what is on file, exactly
+ * as `syncPackingLists` does, so the guard and the writer agree about what is
+ * being claimed.
+ */
+function packedSets(invoiceId: number, lists: PackingListInput[] | undefined): PackedSet[] {
+  const onFile = packedRowsByList(invoiceId);
+  if (!lists) return [...onFile.values()].map((rows) => ({ rows }));
+  return lists.map((want) => ({
+    rows: want.items
+      ? want.items.map((it) => packedValue(it.packed_qty))
+      : (want.id ? onFile.get(Number(want.id)) ?? [] : []),
+  }));
 }
 
 function saveItems(invoiceId: number, items: LineItemInput[], taxType: 'none' | 'cgst_sgst' | 'igst', freight: number, insurance: number, currency: string, discountPct = 0, discountFlat = 0) {
@@ -611,7 +734,7 @@ invoicesRouter.post('/', (req: AuthedRequest, res) => {
     const due = String(body.due_date ?? '').trim();
     if (/^\d{4}-\d{2}-\d{2}$/.test(due)) db.prepare('UPDATE commercial_invoices SET due_date = ? WHERE id = ?').run(due, id);
     saveItems(id, (body.items ?? []) as LineItemInput[], h.tax_type, h.freight, h.insurance, h.currency, h.discount_pct, h.discount_flat);
-    syncPackingList(id, req.user!.id, body.packing as PackingInput | undefined);
+    syncPackingLists(id, req.user!.id, packingBody(body));
     return id;
   });
   // Billing is a fact about the order behind it, whether the invoice was raised
@@ -660,21 +783,28 @@ invoicesRouter.put('/:id', (req: AuthedRequest, res) => {
   const taken = numberInUseError(req, 'commercial_invoices', Number(existing.company_id), String(body.number ?? ''), id);
   if (taken) return res.status(409).json({ error: taken });
   /*
-   * The packing card carries its own number, and `syncPackingList` runs
-   * inside this save's transaction — so a clash typed there rolls the whole
-   * invoice back, which is right and was measured, and reads as the invoice
-   * refusing to save for no stated reason. Asked here it names the list in
-   * the way instead, and nothing is written.
+   * The packing card carries a number per container, and `syncPackingLists`
+   * runs inside this save's transaction — so a clash typed there rolls the
+   * whole invoice back, which is right and was measured, and reads as the
+   * invoice refusing to save for no stated reason. Asked here it names the
+   * list in the way instead, and nothing is written.
    */
-  const plRow = db.prepare('SELECT id, company_id FROM packing_lists WHERE invoice_id = ?').get(id) as
-    { id: number; company_id: number } | undefined;
-  const plTaken = numberInUseError(
-    req, 'packing_lists',
-    Number(plRow?.company_id ?? existing.company_id),
-    String((body.packing as PackingInput | undefined)?.number ?? ''),
-    plRow?.id,
-  );
+  const plTaken = packingNumberError(req, id, Number(existing.company_id), packingBody(body));
   if (plTaken) return res.status(409).json({ error: plTaken });
+  /*
+   * And the containers between them may not hold more of a line than this
+   * invoice bills (2026-12-01). Measured against the figures `computeTotals`
+   * is about to produce where the body sends items, never the body's own —
+   * `creditTotalError`'s rule about the same class of guard — and against the
+   * stored lines where it does not.
+   */
+  const overPacked = packedLimitError(
+    Array.isArray(body.items)
+      ? computeTotals(body.items as LineItemInput[], h.tax_type, h.freight, h.insurance, h.currency, 0, h.discount_pct, h.discount_flat).items
+      : billedLinesOf(id),
+    packedSets(id, packingBody(body)),
+  );
+  if (overPacked) return res.status(400).json({ error: overPacked });
   transaction(() => {
     db.prepare(
       `UPDATE commercial_invoices SET number = ?, column_config = ?, ${headerFields.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`
@@ -687,7 +817,7 @@ invoicesRouter.put('/:id', (req: AuthedRequest, res) => {
       id
     );
     if (Array.isArray(body.items)) saveItems(id, body.items as LineItemInput[], h.tax_type, h.freight, h.insurance, h.currency, h.discount_pct, h.discount_flat);
-    syncPackingList(id, req.user!.id, body.packing as PackingInput | undefined);
+    syncPackingLists(id, req.user!.id, packingBody(body));
     resetApprovalOnEdit('commercial_invoices', id);
   });
   // The total may have changed, and so may the proforma it draws its advance

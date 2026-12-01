@@ -193,6 +193,28 @@ export const isPieceBasis = (unit: string | undefined | null): boolean =>
   piecesPerBillingUnit(unit) != null;
 
 /**
+ * Pieces on a goods line, by the one rule above (`piecesOrdered`: the packing
+ * count, else the billed quantity converted by its basis) — `null` on a charge
+ * or a weight-billed line, which has no pieces to state. **This is what every
+ * Quantity column in the app prints**, which is why it lives here beside the
+ * two helpers it is built from rather than inside one printer: it was private
+ * to `services/pdf.ts` until the packing list needed a per-container quantity
+ * stated in the same unit the column prints, and `services/packing.ts` cannot
+ * import from `pdf.ts` without closing a cycle.
+ *
+ * Shared by the proforma and the commercial invoice since 2026-09-17, when the
+ * invoice printed *342 per 1000* under Quantity against the proforma's
+ * *3,42,000* (the client: *"Some error in Quantity. Rate format is also
+ * different from PI"*): the two documents describe one shipment and have to
+ * say the same thing about it.
+ */
+export const piecesOf = (
+  it: { qty?: number | null; unit?: string | null; total_pcs?: number | null; is_charge?: number | boolean }
+): number | null =>
+  (it.is_charge || !isPieceBasis(it.unit) ? null
+    : piecesOrdered({ qty: it.qty, unit: it.unit ?? undefined, total_pcs: it.total_pcs }));
+
+/**
  * The quantity a line is actually billed on.
  *
  * When the rate is per piece or per 1000 *and* the packing figures say how

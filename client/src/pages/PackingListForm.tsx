@@ -27,7 +27,7 @@ interface Draft {
   items: PackingListItem[];
 }
 
-const emptyItem = (): PackingListItem => ({ description: '', hsn_code: '', qty: null, unit: 'unit', packages: '', dimensions: '', gross_weight: 0, net_weight: 0 });
+const emptyItem = (): PackingListItem => ({ description: '', hsn_code: '', qty: null, unit: 'unit', packed_qty: null, packages: '', dimensions: '', gross_weight: 0, net_weight: 0 });
 
 export default function PackingListFormPage() {
   const { id } = useParams();
@@ -73,6 +73,8 @@ export default function PackingListFormPage() {
           invoice_id: p.invoice_id,
           customer_id: p.customer_id,
           lot_no: p.lot_no ?? d.lot_no,
+          // No packed quantity: a container created here states one when
+          // somebody says what is in it, and silence prints the invoice's own.
           items: p.items.map((it) => ({ ...emptyItem(), description: it.description, hsn_code: it.hsn_code ?? '', qty: it.qty, unit: it.unit })),
         }));
         setPrefilled(true);
@@ -176,6 +178,10 @@ export default function PackingListFormPage() {
                 <th className="pb-1 pr-2 w-20">HSN</th>
                 <th className="pb-1 pr-2 w-20">Qty</th>
                 <th className="pb-1 pr-2 w-24">Unit</th>
+                {/* How much of the line is in this container (2026-12-01) —
+                    only ever a question about a list the invoice owns, a
+                    standalone one stating its own quantities in Qty. */}
+                {!!linkedInvoiceId && <th className="pb-1 pr-2 w-28">In this container</th>}
                 <th className="pb-1 pr-2 w-28">Packages</th>
                 <th className="pb-1 pr-2 w-32">Dimensions</th>
                 <th className="pb-1 pr-2 w-24">Net Wt (kg)</th>
@@ -204,6 +210,20 @@ export default function PackingListFormPage() {
                       </Select>
                     </td>
                   </ReadOnlyFields>
+                  {/*
+                    * Blank on every row prints the invoice's own quantities,
+                    * which is every list raised before 2026-12-01; a figure
+                    * anywhere makes this a container's own list and a blank
+                    * row is then not on its paper. `services/packing.ts`
+                    * owns that rule and refuses more than the invoice bills.
+                    */}
+                  {!!linkedInvoiceId && (
+                    <td className="py-1.5 pr-2">
+                      <Input type="number" min={0} step="any" value={it.packed_qty ?? ''}
+                        onChange={(e) => setItem(i, { packed_qty: e.target.value === '' ? null : Number(e.target.value) })}
+                        placeholder={it.qty != null ? fmtQty(it.qty) : ''} />
+                    </td>
+                  )}
                   <td className="py-1.5 pr-2"><Input value={it.packages} onChange={(e) => setItem(i, { packages: e.target.value })} placeholder="e.g. 10 cartons" /></td>
                   <td className="py-1.5 pr-2"><Input value={it.dimensions} onChange={(e) => setItem(i, { dimensions: e.target.value })} placeholder="60x40x40 cm" /></td>
                   <td className="py-1.5 pr-2"><Input type="number" min={0} step="any" value={it.net_weight || ''} onChange={(e) => setItem(i, { net_weight: Number(e.target.value) })} /></td>

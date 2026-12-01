@@ -6,6 +6,7 @@ import type { AuthedRequest } from '../middleware/auth.js';
 import { scopeClause, canAccessCustomer, raiseForError } from '../middleware/scope.js';
 import { resolveCompanyId } from '../services/companies.js';
 import { listBody } from '../services/pagination.js';
+import { packedLimitError, packedRowsByList, billedLinesOf } from '../services/packing.js';
 
 export const packingListsRouter = Router();
 
@@ -22,6 +23,13 @@ interface PlItemInput {
   hsn_code?: string;
   qty?: number | null;
   unit?: string;
+  /**
+   * How much of this line is in **this container** (2026-12-01). Carried here
+   * as well as on the invoice's own card because this form edits the same
+   * rows: a save that dropped the column would wipe what the card had stated,
+   * which is the whole figure the container-wise list prints.
+   */
+  packed_qty?: number | null;
   packages?: string;
   dimensions?: string;
   gross_weight?: number;
@@ -64,12 +72,13 @@ function saveItems(plId: number, items: PlItemInput[], invoiceId?: number | null
     ).all(invoiceId) as { description: string; hsn_code: string; qty: number | null; unit: string; is_charge: number }[];
     db.prepare('DELETE FROM packing_list_items WHERE packing_list_id = ?').run(plId);
     const insLinked = db.prepare(
-      `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packages, dimensions, gross_weight, net_weight, is_charge, custom1, custom2, custom3, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packed_qty, packages, dimensions, gross_weight, net_weight, is_charge, custom1, custom2, custom3, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     invItems.forEach((inv, i) => {
       const p = items[i] ?? {};
       insLinked.run(plId, inv.description, inv.hsn_code ?? '', inv.qty ?? null, inv.unit ?? 'unit',
+        packedValue(p.packed_qty),
         String(p.packages ?? ''), String(p.dimensions ?? ''), Number(p.gross_weight ?? 0), Number(p.net_weight ?? 0),
         inv.is_charge ? 1 : 0,
         String(p.custom1 ?? ''), String(p.custom2 ?? ''), String(p.custom3 ?? ''), i);
@@ -82,14 +91,41 @@ function saveItems(plId: number, items: PlItemInput[], invoiceId?: number | null
 function saveStandaloneItems(plId: number, items: PlItemInput[]) {
   db.prepare('DELETE FROM packing_list_items WHERE packing_list_id = ?').run(plId);
   const ins = db.prepare(
-    `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packages, dimensions, gross_weight, net_weight, custom1, custom2, custom3, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO packing_list_items (packing_list_id, description, hsn_code, qty, unit, packed_qty, packages, dimensions, gross_weight, net_weight, custom1, custom2, custom3, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   items.forEach((it, i) =>
-    ins.run(plId, String(it.description ?? ''), String(it.hsn_code ?? ''), it.qty ?? null, String(it.unit ?? 'unit'), String(it.packages ?? ''),
+    ins.run(plId, String(it.description ?? ''), String(it.hsn_code ?? ''), it.qty ?? null, String(it.unit ?? 'unit'),
+      packedValue(it.packed_qty), String(it.packages ?? ''),
       String(it.dimensions ?? ''), Number(it.gross_weight ?? 0), Number(it.net_weight ?? 0),
       String(it.custom1 ?? ''), String(it.custom2 ?? ''), String(it.custom3 ?? ''), i)
   );
+}
+
+/** A stated packed quantity, or NULL for silence — which is what the rule reads. */
+const packedValue = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+/**
+ * The containers between them may not hold more of a line than the invoice
+ * bills. This form saves **one** list, so the set handed to the guard is its
+ * proposed rows beside what every other list of that invoice holds on file —
+ * assembled here rather than inside the guard, which is why that function
+ * takes the whole intended set and has no mode (see `services/packing.ts`).
+ */
+function overPacked(invoiceId: number | null, listId: number | null, items: PlItemInput[] | undefined): string | null {
+  if (!invoiceId || !items) return null;
+  const onFile = packedRowsByList(invoiceId);
+  const others = [...onFile.entries()]
+    .filter(([id]) => id !== listId)
+    .map(([, rows]) => ({ rows }));
+  return packedLimitError(billedLinesOf(invoiceId), [
+    ...others,
+    { rows: items.map((it) => packedValue(it.packed_qty)) },
+  ]);
 }
 
 packingListsRouter.get('/', (req: AuthedRequest, res) => {
@@ -130,6 +166,11 @@ packingListsRouter.post('/', (req: AuthedRequest, res) => {
     ? (db.prepare('SELECT company_id FROM commercial_invoices WHERE id = ?').get(Number(body.invoice_id)) as { company_id: number } | undefined)
     : undefined;
   const companyId = resolveCompanyId(linked?.company_id ?? body.company_id, Number(body.customer_id));
+  const over = overPacked(
+    body.invoice_id ? Number(body.invoice_id) : null, null,
+    Array.isArray(body.items) ? (body.items as PlItemInput[]) : undefined,
+  );
+  if (over) return res.status(400).json({ error: over });
   const id = transaction(() => {
     const number = nextNumber('packing_list', { companyId, date: String(body.date ?? '') });
     const info = db.prepare(
@@ -167,6 +208,12 @@ packingListsRouter.put('/:id', (req: AuthedRequest, res) => {
   // names the document somebody has to go and look at.
   const taken = numberInUseError(req, 'packing_lists', Number(existing.company_id), String(body.number ?? ''), id);
   if (taken) return res.status(409).json({ error: taken });
+  const over = overPacked(
+    body.invoice_id ? Number(body.invoice_id) : (existing.invoice_id as number | null),
+    id,
+    Array.isArray(body.items) ? (body.items as PlItemInput[]) : undefined,
+  );
+  if (over) return res.status(400).json({ error: over });
   transaction(() => {
     db.prepare('UPDATE packing_lists SET number = ?, date = ?, invoice_id = ?, customer_id = ?, shipping_marks = ?, lot_no = ?, remarks = ?, container_no = ?, invoice_reference = ?, shipment_type = ?, column_config = ? WHERE id = ?').run(
       // A blank keeps the issued number: this form's box has always been a

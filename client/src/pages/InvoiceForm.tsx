@@ -20,6 +20,7 @@ import { fmtQty, fmtDate, fmtMoney, today } from '../lib/format';
 import { useDefaultOnce } from '../lib/useDefaultOnce';
 import { useUnsavedChanges } from '../lib/useUnsavedChanges';
 import { packingWeights, grossFor, boxesOn, shippingMarks, BOX_TARE_KG } from '../lib/packing';
+import { isPieceBasis, piecesOrdered } from '../lib/pieces';
 import { useCompanies } from '../components/CompanySelect';
 import HistoryCard from '../components/HistoryCard';
 import { useCustomerBook } from '../lib/useCustomerBook';
@@ -65,16 +66,31 @@ interface Draft {
   tax_type: TaxType;
   column_config: ColumnConfig;
   items: LineItem[];
-  packing: PackingDraft;
+  /**
+   * One packing list **per container** (2026-12-01, the client: *"The packing
+   * list should be container wise, for example a order can go in different
+   * containers, so every container will have a different packing list"*).
+   * Always at least one, and the whole set is sent on save — a list the body
+   * no longer names is deleted, which is what *remove this container*
+   * presses, the same contract the line items have.
+   */
+  packing_lists: PackingDraft[];
 }
 
-/** The packing list is edited here; the server derives its line items from the invoice's. */
+/** One container's packing list; the server derives its line items from the invoice's. */
 interface PackingDraft {
+  /**
+   * Client identity, so the *typed* flags and React's own keys survive a
+   * container being removed from the middle. Stripped on save — the server
+   * identifies a list by `id`, and a list with none is a new container.
+   */
+  key: string;
+  id?: number;
   number?: string;
   date: string;
   shipping_marks: string;
   remarks: string;
-  /** The container the whole list travelled in; mandatory on an export. */
+  /** The container this list travelled in; mandatory on an export. */
   container_no: string;
   /** How it travelled; blank prints the invoice's method of despatch. */
   shipment_type: string;
@@ -85,8 +101,23 @@ interface PackingDraft {
 }
 
 const emptyPackingItem = (): PackingListItem => ({
-  description: '', qty: null, unit: 'unit', packages: '', dimensions: '', gross_weight: 0, net_weight: 0,
+  description: '', qty: null, unit: 'unit', packed_qty: null, packages: '', dimensions: '', gross_weight: 0, net_weight: 0,
 });
+
+let keySeq = 0;
+const newKey = () => `pl${++keySeq}`;
+
+const emptyPackingList = (date: string): PackingDraft => ({
+  key: newKey(), date, shipping_marks: '', remarks: '', container_no: '',
+  shipment_type: '', invoice_reference: '', column_config: {}, items: [],
+});
+
+/** Which rows of which container carry a figure somebody typed. */
+interface TypedFlags {
+  marks?: boolean;
+  container?: boolean;
+  rows: Record<number, { net?: boolean; gross?: boolean; packages?: boolean; packed?: boolean }>;
+}
 
 const emptyDraft = (): Draft => ({
   customer_id: '', pi_id: null, date: today(), currency: 'INR', consignee: '', ship_to_name: '', ship_to_gstin: '', notify_party: '',
@@ -94,7 +125,7 @@ const emptyDraft = (): Draft => ({
   is_export: 0, country_of_origin: '', port_of_loading: '', port_of_discharge: '', final_destination: '',
   notify_party_2: '', method_of_despatch: '', lot_no: '', arn_ref: '', prepared_by: '',
   remarks: '', tax_type: 'igst', column_config: newColumnConfig(), items: [],
-  packing: { date: today(), shipping_marks: '', remarks: '', container_no: '', shipment_type: '', invoice_reference: '', column_config: {}, items: [] },
+  packing_lists: [emptyPackingList(today())],
 });
 
 export default function InvoiceFormPage() {
@@ -132,11 +163,10 @@ export default function InvoiceFormPage() {
    * the same reason. Derived rows re-follow the line as its pieces or boxes
    * are edited.
    */
-  const [typedWeight, setTypedWeight] = useState<Record<number, { net?: boolean; gross?: boolean; packages?: boolean }>>({});
-  /** The container box, like the marks: typed or saved, it is never overwritten. */
-  const [typedContainer, setTypedContainer] = useState(false);
-  // And the shipping marks, the same rule for the one field over the rows.
-  const [typedMarks, setTypedMarks] = useState(false);
+  const [typed, setTyped] = useState<Record<string, TypedFlags>>({});
+  const flags = (key: string): TypedFlags => typed[key] ?? { rows: {} };
+  /** Which container's list is on screen; clamped on render, so a removal cannot strand it. */
+  const [tab, setTab] = useState(0);
   const companies = useCompanies();
   const company = companies.find((c) => c.id === draft.company_id) ?? companies.find((c) => c.is_default) ?? companies[0];
   /*
@@ -146,14 +176,42 @@ export default function InvoiceFormPage() {
    */
   const bankAccounts = company?.bank_accounts ?? [];
   const derivedMarks = shippingMarks(draft.items, company?.company_name ?? settings?.company_name ?? '', draft.port_of_discharge || draft.final_destination);
+  /*
+   * The marks describe the consignment rather than one box of it, so the same
+   * value fills every container's list whose own box is untyped. Numbering
+   * each container's cartons as its own run (1-200, 201-400 …) is deliberately
+   * not done: it needs an ordering of cartons across containers that nothing
+   * records, and it is one edit away in a free-text box.
+   */
   useEffect(() => {
-    if (typedMarks || !derivedMarks) return;
-    setDraft((d) => (d.packing.shipping_marks === derivedMarks ? d : { ...d, packing: { ...d.packing, shipping_marks: derivedMarks } }));
-  }, [derivedMarks, typedMarks]);
-  const markTyped = (i: number, key: 'net' | 'gross' | 'packages') =>
-    setTypedWeight((t) => ({ ...t, [i]: { ...t[i], [key]: true } }));
+    if (!derivedMarks) return;
+    setDraft((d) => {
+      const lists = d.packing_lists.map((pl) =>
+        (typed[pl.key]?.marks || pl.shipping_marks === derivedMarks ? pl : { ...pl, shipping_marks: derivedMarks }));
+      return lists.some((pl, i) => pl !== d.packing_lists[i]) ? { ...d, packing_lists: lists } : d;
+    });
+  }, [derivedMarks, typed]);
+  const markTyped = (key: string, i: number, field: 'net' | 'gross' | 'packages' | 'packed') =>
+    setTyped((t) => {
+      const f = t[key] ?? { rows: {} };
+      return { ...t, [key]: { ...f, rows: { ...f.rows, [i]: { ...f.rows[i], [field]: true } } } };
+    });
+  const markField = (key: string, field: 'marks' | 'container') =>
+    setTyped((t) => ({ ...t, [key]: { ...(t[key] ?? { rows: {} }), [field]: true } }));
   const weightOf = (productId: number | null | undefined) =>
     productId ? products.find((p) => p.id === productId)?.weight_grams ?? null : null;
+  /**
+   * Pieces of invoice line `i` in container `pl` — the stated figure where the
+   * list is container-wise, the whole line otherwise, which is what a single
+   * container holds. `services/packing.ts` owns the same rule on the server;
+   * this is the preview of it, and the two have to agree or the weights the
+   * form derives describe a different consignment from the one that prints.
+   */
+  const packedOn = (pl: PackingDraft, i: number): number | null | undefined => {
+    const stated = pl.items[i]?.packed_qty;
+    if (stated == null) return undefined;
+    return isPieceBasis(draft.items[i]?.unit) ? Number(stated) : undefined;
+  };
   const derivedWeights = draft.items.map((line) => packingWeights(line, weightOf(line.product_id)));
   /*
    * The container the trips billed under this invoice name, when they all
@@ -166,35 +224,65 @@ export default function InvoiceFormPage() {
    */
   const tripContainers = [...new Set((existing?.despatches ?? []).map((d) => String(d.container_no || '').trim()).filter(Boolean))];
   const defaultContainer = tripContainers.length === 1 ? tripContainers[0] : '';
+  /*
+   * **The first container's list only.** One container on the trips and one
+   * list is the single-container shipment this was written for; with several
+   * of either, writing the same box number onto every list would state that
+   * three containers were one, and the register records no ordering between
+   * its trips and these lists to do better than that.
+   */
   useEffect(() => {
-    if (typedContainer || !defaultContainer) return;
-    setDraft((d) => (d.packing.container_no === defaultContainer ? d : { ...d, packing: { ...d.packing, container_no: defaultContainer } }));
-  }, [defaultContainer, typedContainer]);
+    if (!defaultContainer) return;
+    setDraft((d) => {
+      const first = d.packing_lists[0];
+      if (!first || d.packing_lists.length !== 1) return d;
+      if (typed[first.key]?.container || first.container_no === defaultContainer) return d;
+      return { ...d, packing_lists: [{ ...first, container_no: defaultContainer }, ...d.packing_lists.slice(1)] };
+    });
+  }, [defaultContainer, typed]);
   useEffect(() => {
     setDraft((d) => {
-      const items = [...d.packing.items];
-      let changed = false;
-      d.items.forEach((line, i) => {
-        const w = products.length ? packingWeights(line, weightOf(line.product_id)) : null;
-        const row = items[i] ?? emptyPackingItem();
-        const patch: Partial<PackingListItem> = {};
-        // The box count is the invoice line's own, in the words the PDF prints.
-        const boxes = line.is_charge ? null : boxesOn(line);
-        const packages = boxes == null ? '' : `${fmtQty(boxes)} CTN`;
-        if (packages && !typedWeight[i]?.packages && row.packages !== packages) patch.packages = packages;
-        if (w && !typedWeight[i]?.net && row.net_weight !== w.net) patch.net_weight = w.net;
-        // Gross builds on the net that stands — the typed one where somebody
-        // weighed the goods, else the catalogue's — plus the carton allowance.
-        const netBase = typedWeight[i]?.net ? row.net_weight : w?.net;
-        if (!line.is_charge && netBase && !typedWeight[i]?.gross) {
-          const gross = grossFor(netBase, line);
-          if (gross != null && row.gross_weight !== gross) patch.gross_weight = gross;
-        }
-        if (Object.keys(patch).length) { items[i] = { ...row, ...patch }; changed = true; }
+      let any = false;
+      const lists = d.packing_lists.map((pl) => {
+        const items = [...pl.items];
+        const wise = pl.items.some((it) => it.packed_qty != null);
+        let changed = false;
+        d.items.forEach((line, i) => {
+          /*
+           * Nothing of this line is in this container, so there is nothing to
+           * derive a weight or a box count from — found in the render, where
+           * the absent row carried the whole line's 1,000 kg and the card's
+           * own total then read 6,145 against the 5,145 its paper prints.
+           */
+          if (wise && !(Number(pl.items[i]?.packed_qty ?? 0) > 0)) return;
+          // What this container holds of the line, where it says — so a
+          // container with a third of a line weighs a third of it.
+          const pcs = packedOn(pl, i);
+          const w = products.length ? packingWeights(line, weightOf(line.product_id), pcs) : null;
+          const row = items[i] ?? emptyPackingItem();
+          const t = typed[pl.key]?.rows[i];
+          const patch: Partial<PackingListItem> = {};
+          // The box count is the invoice line's own, in the words the PDF prints.
+          const boxes = line.is_charge ? null : boxesOn(line, pcs);
+          const packages = boxes == null ? '' : `${fmtQty(boxes)} CTN`;
+          if (packages && !t?.packages && row.packages !== packages) patch.packages = packages;
+          if (w && !t?.net && row.net_weight !== w.net) patch.net_weight = w.net;
+          // Gross builds on the net that stands — the typed one where somebody
+          // weighed the goods, else the catalogue's — plus the carton allowance.
+          const netBase = t?.net ? row.net_weight : w?.net;
+          if (!line.is_charge && netBase && !t?.gross) {
+            const gross = grossFor(netBase, line, pcs);
+            if (gross != null && row.gross_weight !== gross) patch.gross_weight = gross;
+          }
+          if (Object.keys(patch).length) { items[i] = { ...row, ...patch }; changed = true; }
+        });
+        if (!changed) return pl;
+        any = true;
+        return { ...pl, items };
       });
-      return changed ? { ...d, packing: { ...d.packing, items } } : d;
+      return any ? { ...d, packing_lists: lists } : d;
     });
-  }, [draft.items, products, typedWeight]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draft.items, draft.packing_lists, products, typed]); // eslint-disable-line react-hooks/exhaustive-deps
   /*
    * The due date on a saved invoice is held apart from the draft and saved
    * the moment it is picked, through `PATCH /due-date` (the tracker's route):
@@ -219,28 +307,41 @@ export default function InvoiceFormPage() {
         id: _id, status: _s, discount_amount: _da, subtotal: _st, tax_total: _tt, grand_total: _gt,
         customer_name: _cn, pi_number: _pn, variance: _v, payments: _p, amount_received: _ar, balance_due: _bd, advance_applied: _av,
         approval_status: _as, approved_at: _aa, approval_note: _an, approved_by_name: _ab, created_by_name: _cb,
-        packing: _pk,
+        packing_lists: _pk,
         ...rest
       } = existing;
-      // A saved weight is a figure somebody put there; keep it whatever the catalogue says.
-      setTypedWeight(Object.fromEntries((existing.packing?.items ?? []).map((p, i) => [i, { net: !!p.net_weight, gross: !!p.gross_weight, packages: !!p.packages.trim() }])));
-      setTypedMarks(!!(existing.packing?.shipping_marks ?? '').trim());
-      setTypedContainer(!!(existing.packing?.container_no ?? '').trim());
+      /*
+       * One draft list per container, always at least one: an invoice saved
+       * before a packing list existed, or one still being created, gets the
+       * empty first container rather than a card with nothing to edit.
+       */
+      const lists: PackingDraft[] = (existing.packing_lists ?? []).map((pl) => ({
+        key: newKey(),
+        id: pl.id,
+        number: pl.number,
+        date: pl.date ?? existing.date,
+        shipping_marks: pl.shipping_marks ?? '',
+        remarks: pl.remarks ?? '',
+        container_no: pl.container_no ?? '',
+        shipment_type: pl.shipment_type ?? '',
+        invoice_reference: pl.invoice_reference ?? '',
+        column_config: pl.column_config ?? {},
+        items: pl.items ?? [],
+      }));
+      if (!lists.length) lists.push(emptyPackingList(existing.date));
+      // A saved figure is one somebody put there; keep it whatever the catalogue says.
+      setTyped(Object.fromEntries(lists.map((pl) => [pl.key, {
+        marks: !!pl.shipping_marks.trim(),
+        container: !!pl.container_no.trim(),
+        rows: Object.fromEntries(pl.items.map((p, i) => [i, {
+          net: !!p.net_weight, gross: !!p.gross_weight, packages: !!p.packages.trim(), packed: p.packed_qty != null,
+        }])),
+      }])));
       setDraft({
         ...(rest as unknown as Draft),
         column_config: existing.column_config ?? {},
         items: existing.items ?? [],
-        packing: {
-          number: existing.packing?.number,
-          date: existing.packing?.date ?? existing.date,
-          shipping_marks: existing.packing?.shipping_marks ?? '',
-          remarks: existing.packing?.remarks ?? '',
-          container_no: existing.packing?.container_no ?? '',
-          shipment_type: existing.packing?.shipment_type ?? '',
-          invoice_reference: existing.packing?.invoice_reference ?? '',
-          column_config: existing.packing?.column_config ?? {},
-          items: existing.packing?.items ?? [],
-        },
+        packing_lists: lists,
       });
     }
   }, [existing]);
@@ -293,8 +394,14 @@ export default function InvoiceFormPage() {
     can: !!draft.customer_id && draft.items.length > 0,
   });
 
+  /** `key` is this page's own identity for a container and is no business of the server's. */
+  const payload = (d: Draft) => ({
+    ...d,
+    packing_lists: d.packing_lists.map(({ key: _k, ...pl }) => pl),
+  });
+
   const save = useMutation({
-    mutationFn: (d: Draft) => (isNew ? api.post<Invoice>('/api/invoices', d) : api.put<Invoice>(`/api/invoices/${id}`, d)),
+    mutationFn: (d: Draft) => (isNew ? api.post<Invoice>('/api/invoices', payload(d)) : api.put<Invoice>(`/api/invoices/${id}`, payload(d))),
     onSuccess: (inv) => {
       markSaved();
       queryClient.invalidateQueries({ queryKey: ['invoices'] });
@@ -337,18 +444,72 @@ export default function InvoiceFormPage() {
   if (!isNew && !existing) return <div className="text-slate-400">Loading…</div>;
 
   const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+  /** The container on screen. Clamped, so removing the last one cannot strand the card. */
+  const ci = Math.min(tab, draft.packing_lists.length - 1);
+  const packing = draft.packing_lists[ci] ?? emptyPackingList(draft.date);
   const setPacking = (patch: Partial<PackingDraft>) =>
-    setDraft((d) => ({ ...d, packing: { ...d.packing, ...patch } }));
+    setDraft((d) => ({
+      ...d,
+      packing_lists: d.packing_lists.map((pl, k) => (k === ci ? { ...pl, ...patch } : pl)),
+    }));
   // Packing rows follow the invoice's items positionally, so a row may not exist yet.
   const setPackingItem = (i: number, patch: Partial<PackingListItem>) =>
-    setDraft((d) => {
-      const items = [...d.packing.items];
-      while (items.length <= i) items.push(emptyPackingItem());
-      items[i] = { ...items[i], ...patch };
-      return { ...d, packing: { ...d.packing, items } };
-    });
-  const totalNet = draft.packing.items.reduce((s, it) => s + (it.net_weight || 0), 0);
-  const totalGross = draft.packing.items.reduce((s, it) => s + (it.gross_weight || 0), 0);
+    setDraft((d) => ({
+      ...d,
+      packing_lists: d.packing_lists.map((pl, k) => {
+        if (k !== ci) return pl;
+        const items = [...pl.items];
+        while (items.length <= i) items.push(emptyPackingItem());
+        items[i] = { ...items[i], ...patch };
+        return { ...pl, items };
+      }),
+    }));
+  /*
+   * A container is added and removed here rather than on the standalone page,
+   * because this is where somebody filling in packing already is. Adding
+   * copies nothing: a new container states its own quantities, and its number
+   * is drawn by the save. Removing deletes a numbered document, so it asks.
+   */
+  const addContainer = () => {
+    /*
+     * A new container starts **empty** — a stated 0 against every goods line,
+     * so it holds nothing until somebody says what went in it.
+     *
+     * The alternative, leaving its rows blank, is silence, and silence is the
+     * whole invoice: a second container added and saved untouched would print
+     * every line of the shipment a second time. Prefilling it with what is
+     * left over was the other option and it is worse, because the figures are
+     * then stated twice over on the two lists and the ceiling refuses the
+     * first thing anybody types. From 0 the sum can only grow, so the guard
+     * is never met by somebody simply filling the form in.
+     */
+    const fresh = {
+      ...emptyPackingList(packing.date || draft.date),
+      items: draft.items.map((it) => ({ ...emptyPackingItem(), packed_qty: it.is_charge ? null : 0 })),
+    };
+    setDraft((d) => ({ ...d, packing_lists: [...d.packing_lists, fresh] }));
+    setTab(draft.packing_lists.length);
+  };
+  const removeContainer = () => {
+    const gone = draft.packing_lists[ci];
+    if (!gone) return;
+    const label = gone.container_no.trim() || gone.number || `Container ${ci + 1}`;
+    if (!confirm(`Remove ${label}? Its packing list and the number it carries go with it, and that cannot be undone.`)) return;
+    setDraft((d) => ({ ...d, packing_lists: d.packing_lists.filter((_, k) => k !== ci) }));
+    setTyped((t) => { const { [gone.key]: _drop, ...rest } = t; return rest; });
+    setTab(Math.max(0, ci - 1));
+  };
+  /** Is this container's list stated container-wise? `isContainerWise` on the server. */
+  const containerWise = packing.items.some((it) => it.packed_qty != null);
+  /*
+   * Over the rows that will be **on this container's paper** — a line it does
+   * not hold is not printed, so counting a weight left on such a row would
+   * make the card's figure disagree with the document, which the render
+   * caught it doing.
+   */
+  const onPaper = packing.items.filter((it) => !containerWise || Number(it.packed_qty ?? 0) > 0);
+  const totalNet = onPaper.reduce((s, it) => s + (it.net_weight || 0), 0);
+  const totalGross = onPaper.reduce((s, it) => s + (it.gross_weight || 0), 0);
   const highVariance = existing?.variance?.filter((v) => Math.abs(v.variance_pct) > 10) ?? [];
   // Paired by position, so a differing description is the signal that the
   // pairing itself might be wrong.
@@ -379,9 +540,23 @@ export default function InvoiceFormPage() {
                     and keep printing; the three files that *are* the
                     invoice take the gate. */}
                 <PdfLink href={`/api/pdf/invoice/${id}`} guard={pdf} blocked={pdfBlocked}><Button variant="secondary">📄 Invoice</Button></PdfLink>
-                <PdfLink href={`/api/pdf/packing-list/${existing!.packing?.id}`} guard={pdf}>
-                  <Button variant="secondary" disabled={!existing!.packing}>📦 Packing List</Button>
-                </PdfLink>
+                {/* One button per container (2026-12-01). With one list it
+                    reads as it always did; with several, each names its own
+                    container so the right paper can be printed for the right
+                    box, and the ＋📦 file below holds all of them. */}
+                {(existing!.packing_lists ?? []).length === 0 ? (
+                  <Button variant="secondary" disabled>📦 Packing List</Button>
+                ) : (
+                  (existing!.packing_lists ?? []).map((pl, k) => (
+                    <PdfLink key={pl.id} href={`/api/pdf/packing-list/${pl.id}`} guard={pdf}>
+                      <Button variant="secondary">
+                        📦 {(existing!.packing_lists ?? []).length > 1
+                          ? (pl.container_no || '').trim() || `Container ${k + 1}`
+                          : 'Packing List'}
+                      </Button>
+                    </PdfLink>
+                  ))
+                )}
                 <PdfLink href={`/api/pdf/invoice-with-packing/${id}`} guard={pdf} blocked={pdfBlocked}><Button>📄+📦 Both</Button></PdfLink>
                 <FollowupButton docType="invoice" docId={Number(id)} customerId={existing!.customer_id} />
                 {/* The ↩ Credit Note button went with the sidebar entry on
@@ -616,18 +791,54 @@ export default function InvoiceFormPage() {
         </Card>
 
         <Card
-          title={`Packing Details${existing?.packing ? ` — ${existing.packing.number}` : ''}`}
+          title={`Packing Details${draft.packing_lists.length > 1 ? ` — ${draft.packing_lists.length} containers` : packing.number ? ` — ${packing.number}` : ''}`}
           actions={
             <ColumnsControl
-              config={draft.packing.column_config}
+              config={packing.column_config}
               onChange={(c) => setPacking({ column_config: c })}
               columns={PACKING_COLUMNS}
             />
           }
         >
           <p className="mb-3 text-sm text-slate-500">
-            The packing list is created and kept in sync with this invoice — same items, same shipment. Fill in how the goods are packed.
+            A packing list per container, created and kept in sync with this invoice — same items, same shipment.
+            Fill in how the goods are packed, and which of them are in each container.
           </p>
+          {/*
+            * One container at a time, so the card stays the size it was
+            * whatever the shipment is. The pill reads the container number
+            * where it has one, which is what somebody is looking for; adding
+            * is offered only on a saved invoice, since the first list is
+            * created by the save and its number is drawn there.
+            */}
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            {draft.packing_lists.map((pl, k) => (
+              <button
+                key={pl.key}
+                type="button"
+                onClick={() => setTab(k)}
+                className={`rounded-md border px-2.5 py-1 text-xs font-medium ${k === ci
+                  ? 'border-brand-600 bg-brand-50 text-brand-700'
+                  : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'}`}
+                title={pl.number ? `${pl.number}${pl.container_no ? ` · ${pl.container_no}` : ''}` : 'Not saved yet'}
+              >
+                {pl.container_no.trim() || `Container ${k + 1}`}
+              </button>
+            ))}
+            {!isNew && (
+              <button type="button" onClick={addContainer}
+                className="rounded-md border border-dashed border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-500 hover:border-slate-400 hover:text-slate-700">
+                + Add container
+              </button>
+            )}
+            {draft.packing_lists.length > 1 && (
+              <button type="button" onClick={removeContainer}
+                className="ml-auto text-xs text-slate-400 hover:text-red-500"
+                title="Remove this container and its packing list">
+                ✕ Remove this container
+              </button>
+            )}
+          </div>
           <div className={`${FIELD_GRID} mb-3`}>
             {!isNew && (
               <Field label="Packing List Number">
@@ -641,45 +852,61 @@ export default function InvoiceFormPage() {
                   The series issues it and a person may argue; uniqueness is
                   the per-company index's, surfacing as the central 409. A box
                   cleared by mistake keeps the issued number — see the guard
-                  in `syncPackingList`.
+                  in `syncPackingLists`. A container not saved yet has none to
+                  show, its number being drawn by the save.
                 */}
                 <DocNumber
-                  value={draft.packing.number}
-                  title="Assigned from this company's packing-list series when the invoice was first saved — editable"
+                  value={packing.number}
+                  title="Assigned from this company's packing-list series when the container was first saved — editable"
                   onChange={(v) => setPacking({ number: v })}
                 />
               </Field>
             )}
             <Field label="Packing List Date">
-              <Input type="date" value={draft.packing.date} onChange={(e) => setPacking({ date: e.target.value })} />
+              <Input type="date" value={packing.date} onChange={(e) => setPacking({ date: e.target.value })} />
             </Field>
             {/* One list, one container (2026-09-20); mandatory on an export,
-                and the invoice will not approve or print without it. */}
+                and the invoice will not approve or print without it — asked
+                of every container since 2026-12-01. */}
             <Field label={draft.is_export ? 'Container No. *' : 'Container No.'}>
-              <Input value={draft.packing.container_no} onChange={(e) => { setTypedContainer(true); setPacking({ container_no: e.target.value }); }} placeholder="e.g. MSKU1234567" />
+              <Input value={packing.container_no} onChange={(e) => { markField(packing.key, 'container'); setPacking({ container_no: e.target.value }); }} placeholder="e.g. MSKU1234567" />
             </Field>
             {/* How it travelled, as the boxed customs grid states it on both
                 documents (2026-11-03). Blank prints the invoice's own Method
                 of Dispatch, which is what the cell printed before the field
                 existed, so nothing already on file changes; the commercial
-                invoice reads this same value, or one file's two pages would
-                state two different answers. */}
+                invoice reads the first container's answer, or one file's
+                pages would state two different ones. */}
             <Field label="Type of Shipment">
-              <Input value={draft.packing.shipment_type} onChange={(e) => setPacking({ shipment_type: e.target.value })}
+              <Input value={packing.shipment_type} onChange={(e) => setPacking({ shipment_type: e.target.value })}
                 placeholder={draft.method_of_despatch || 'e.g. FCL'} />
             </Field>
             <Field label="Shipping Marks" className="sm:col-span-2">
-              <Input value={draft.packing.shipping_marks} onChange={(e) => { setTypedMarks(true); setPacking({ shipping_marks: e.target.value }); }} placeholder="e.g. 1-590/AGLO POLY/NACALA" />
+              <Input value={packing.shipping_marks} onChange={(e) => { markField(packing.key, 'marks'); setPacking({ shipping_marks: e.target.value }); }} placeholder="e.g. 1-590/AGLO POLY/NACALA" />
             </Field>
             {/* The Invoice Reference block on the printed list, where the
                 desk wants other words in it (2026-09-20). */}
             <Field label="Invoice Reference (printed)" className="sm:col-span-2">
-              <Textarea rows={2} value={draft.packing.invoice_reference} onChange={(e) => setPacking({ invoice_reference: e.target.value })}
+              <Textarea rows={2} value={packing.invoice_reference} onChange={(e) => setPacking({ invoice_reference: e.target.value })}
                 placeholder={existing ? `${existing.number} DATED ${fmtDate(existing.date)}${existing.pi_number ? `\nP.I. NO: ${existing.pi_number} DATED …` : ''}` : "Blank = this invoice's number and date, with the P.I. under it"} />
               <div className="mt-0.5 text-[11px] leading-4 text-slate-400">Blank prints this invoice's number and date, with the P.I. under it.</div>
             </Field>
           </div>
 
+          {/*
+            * A list that states nothing prints the invoice's **whole**
+            * quantity on every line, which is right for the one container a
+            * shipment usually goes in and wrong the moment there are two.
+            * Said here rather than left to be found on the paper: it is the
+            * one state of this card that reads as finished and is not.
+            */}
+          {draft.packing_lists.length > 1 && !containerWise && draft.items.length > 0 && (
+            <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              This container states no quantities, so its packing list prints every line at the
+              invoice's full quantity. Type what is actually in it to split the shipment between
+              the containers.
+            </p>
+          )}
           {draft.items.length === 0 ? (
             <p className="py-4 text-center text-sm text-slate-400">Add line items above and their packing rows will appear here.</p>
           ) : (
@@ -688,6 +915,7 @@ export default function InvoiceFormPage() {
                 <thead>
                   <tr className={TH_CLASS}>
                     <th className="pb-1 pr-2">Item (from invoice)</th>
+                    <th className="pb-1 pr-2 w-32">In this container</th>
                     <th className="pb-1 pr-2 w-28">Packages</th>
                     <th className="pb-1 pr-2 w-32">Dimensions</th>
                     <th className="pb-1 pr-2 w-24">Net Wt (kg)</th>
@@ -696,32 +924,65 @@ export default function InvoiceFormPage() {
                 </thead>
                 <tbody>
                   {draft.items.map((it, i) => {
-                    const p = draft.packing.items[i] ?? emptyPackingItem();
+                    const p = packing.items[i] ?? emptyPackingItem();
+                    // The whole line, in the unit this container's figure is stated in.
+                    const whole = isPieceBasis(it.unit) ? piecesOrdered(it) : it.qty;
+                    /*
+                     * Container-wise and none of this line in this one: not
+                     * on its paper. A stated **0** counts as none — `holdsLine`
+                     * on the server, which the printer filters by.
+                     */
+                    const absent = containerWise && !(Number(p.packed_qty ?? 0) > 0);
+                    const unit = isPieceBasis(it.unit) ? 'pcs' : it.unit === 'unit' ? 'pcs' : it.unit;
                     return (
-                      <tr key={i} className="border-b border-slate-100 align-top">
+                      <tr key={i} className={`border-b border-slate-100 align-top ${absent ? 'opacity-50' : ''}`}>
                         <td className="py-1.5 pr-2">
                           <div className="text-sm">{it.description || <span className="text-slate-400">(untitled item)</span>}</div>
                           <div className="text-xs text-slate-400">
                             {it.qty != null ? `${fmtQty(it.qty)} ${it.unit}` : 'no qty'}{it.hsn_code ? ` · HSN ${it.hsn_code}` : ''}
                           </div>
                         </td>
+                        {/*
+                          * How much of this line is in this container
+                          * (2026-12-01). Blank on **every** row is the ordinary
+                          * single-container shipment and prints the invoice's
+                          * own quantities, exactly as it always did; once any
+                          * row carries a figure this list is a container's own
+                          * and a blank row is not on its paper, which the row
+                          * says rather than leaving it to be discovered.
+                          */}
                         <td className="py-1.5 pr-2">
-                          <Input value={p.packages} onChange={(e) => { markTyped(i, 'packages'); setPackingItem(i, { packages: e.target.value }); }} placeholder="e.g. 130 CTN" />
+                          {it.is_charge ? (
+                            <span className="text-xs text-slate-300">—</span>
+                          ) : (
+                            <>
+                              <Input type="number" min={0} step="any" value={p.packed_qty ?? ''}
+                                onChange={(e) => { markTyped(packing.key, i, 'packed'); setPackingItem(i, { packed_qty: e.target.value === '' ? null : Number(e.target.value) }); }}
+                                placeholder={whole != null ? fmtQty(whole) : ''} />
+                              <div className="mt-0.5 text-[11px] leading-4 text-slate-400">
+                                {absent ? <span className="text-amber-600">not in this container</span>
+                                  : whole != null ? `of ${fmtQty(whole)} ${unit}` : unit}
+                              </div>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-1.5 pr-2">
+                          <Input value={p.packages} onChange={(e) => { markTyped(packing.key, i, 'packages'); setPackingItem(i, { packages: e.target.value }); }} placeholder="e.g. 130 CTN" />
                         </td>
                         <td className="py-1.5 pr-2">
                           <Input value={p.dimensions} onChange={(e) => setPackingItem(i, { dimensions: e.target.value })} placeholder="60x40x40 cm" />
                         </td>
                         <td className="py-1.5 pr-2">
-                          <Input type="number" min={0} step="any" value={p.net_weight || ''} onChange={(e) => { markTyped(i, 'net'); setPackingItem(i, { net_weight: Number(e.target.value) }); }} />
+                          <Input type="number" min={0} step="any" value={p.net_weight || ''} onChange={(e) => { markTyped(packing.key, i, 'net'); setPackingItem(i, { net_weight: Number(e.target.value) }); }} />
                           {/* Where the figure came from, so it is checkable rather than magic. */}
-                          {derivedWeights[i] && !typedWeight[i]?.net && (
+                          {!absent && derivedWeights[i] && !flags(packing.key).rows[i]?.net && (
                             <div className="mt-0.5 text-[11px] leading-4 text-slate-400">{weightOf(it.product_id)} g/pc</div>
                           )}
                         </td>
                         <td className="py-1.5 pr-2">
-                          <Input type="number" min={0} step="any" value={p.gross_weight || ''} onChange={(e) => { markTyped(i, 'gross'); setPackingItem(i, { gross_weight: Number(e.target.value) }); }} />
-                          {!it.is_charge && (typedWeight[i]?.net ? !!p.net_weight : !!derivedWeights[i]) && boxesOn(it) != null && !typedWeight[i]?.gross && (
-                            <div className="mt-0.5 text-[11px] leading-4 text-slate-400">+{BOX_TARE_KG} kg × {fmtQty(boxesOn(it))} box</div>
+                          <Input type="number" min={0} step="any" value={p.gross_weight || ''} onChange={(e) => { markTyped(packing.key, i, 'gross'); setPackingItem(i, { gross_weight: Number(e.target.value) }); }} />
+                          {!absent && !it.is_charge && (flags(packing.key).rows[i]?.net ? !!p.net_weight : !!derivedWeights[i]) && boxesOn(it, packedOn(packing, i)) != null && !flags(packing.key).rows[i]?.gross && (
+                            <div className="mt-0.5 text-[11px] leading-4 text-slate-400">+{BOX_TARE_KG} kg × {fmtQty(boxesOn(it, packedOn(packing, i)))} box</div>
                           )}
                         </td>
                       </tr>
@@ -737,7 +998,7 @@ export default function InvoiceFormPage() {
           )}
 
           <Field label="Packing List Remarks" className="mt-3">
-            <Textarea rows={2} value={draft.packing.remarks} onChange={(e) => setPacking({ remarks: e.target.value })} placeholder="e.g. Seaworthy wooden crates, VCI wrapped." />
+            <Textarea rows={2} value={packing.remarks} onChange={(e) => setPacking({ remarks: e.target.value })} placeholder="e.g. Seaworthy wooden crates, VCI wrapped." />
           </Field>
         </Card>
 

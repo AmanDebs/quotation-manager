@@ -4,12 +4,13 @@ import type { TDocumentDefinitions, Content } from 'pdfmake/interfaces';
 import { inflateSync } from 'node:zlib';
 import { db } from '../db/connection.js';
 import { amountInWords } from './amountInWords.js';
-import { round2, isPieceBasis, piecesPerBillingUnitOf, piecesOrdered, computeTotals, discountPctShown } from './totals.js';
+import { round2, isPieceBasis, piecesPerBillingUnitOf, piecesOrdered, piecesOf, computeTotals, discountPctShown } from './totals.js';
 import { invoiceReceivable, proformaAdvance, orderAdvance } from './receivables.js';
 import { batchById, lotsUnderCoa, batchesOnDespatch, batchesOnCreditNote } from './batch.js';
 import { getCompany, defaultCompany } from './companies.js';
 import { fmtDate, fmtNum } from './format.js';
 import { coaHeaderFields, printedCoaFields } from './coaHeader.js';
+import { isContainerWise, holdsLine, packedQuantity } from './packing.js';
 
 // The npm package ships fonts only as base64 vfs; decode them for the server printer.
 const vfs: Record<string, string> =
@@ -1821,18 +1822,6 @@ function withoutBlankLines(text: string): string {
 }
 
 /**
- * Pieces on a goods line, by the one rule (`piecesOrdered`: the packing count,
- * else the billed quantity converted by its basis) — `null` on a charge or a
- * weight-billed line, which has no pieces to state. Shared by the proforma and
- * the commercial invoice since 2026-09-17, when the invoice printed *342 per
- * 1000* under Quantity against the proforma's *3,42,000* (the client: *"Some
- * error in Quantity. Rate format is also different from PI"*): the two
- * documents describe one shipment and have to say the same thing about it.
- */
-const piecesOf = (it: Row): number | null =>
-  (it.is_charge || !isPieceBasis(it.unit) ? null : piecesOrdered({ qty: it.qty, unit: it.unit, total_pcs: it.total_pcs }));
-
-/**
  * A rate per 1000 pieces can only be *read off* a line that has at least a
  * thousand of them. Below that the division extrapolates: a one-off charge
  * entered as a line — "Indicative Freight (1 x 40FT HQ)", quantity 1 —
@@ -2020,8 +2009,16 @@ export function buildInvoicePdf(id: number): TDocumentDefinitions {
    * both documents, so `invoice-with-packing` would otherwise state two
    * different answers on two pages of one file. Blank on both is the method
    * of despatch, which is what each printed before the column.
+   *
+   * **The first container's list that states one**, an invoice having had a
+   * set of them since 2026-12-01. This is one customs cell on one document,
+   * so it states one answer; the containers of a shipment are ordinarily the
+   * same type, and where they are not the per-container lists each say their
+   * own.
    */
-  const invPl = db.prepare('SELECT shipment_type FROM packing_lists WHERE invoice_id = ?').get(id) as Row | undefined;
+  const invPl = db.prepare(
+    "SELECT shipment_type FROM packing_lists WHERE invoice_id = ? AND TRIM(shipment_type) <> '' ORDER BY id LIMIT 1"
+  ).get(id) as Row | undefined;
 
   const cur = inv.currency;
   const showTax = inv.tax_type !== 'none';
@@ -2359,13 +2356,30 @@ export function buildPackingListPdf(id: number): TDocumentDefinitions {
   // copy is a second colour that can disagree with the one on the invoice
   // it travels with. A standalone list, linked to no invoice, has neither.
   const invItems = inv
-    ? (db.prepare('SELECT color, total_pcs FROM invoice_items WHERE invoice_id = ? ORDER BY sort_order, id').all(inv.id) as Row[])
+    ? (db.prepare('SELECT color, qty, unit, total_pcs, is_charge FROM invoice_items WHERE invoice_id = ? ORDER BY sort_order, id').all(inv.id) as Row[])
     : [];
-  // Charge lines are stored so the list keeps its index alignment with the
-  // invoice, but nothing is packed against freight — they are not printed.
+  /*
+   * Charge lines are stored so the list keeps its index alignment with the
+   * invoice, but nothing is packed against freight — they are not printed.
+   *
+   * And **only what is in this container** (2026-12-01): where any row states
+   * a packed quantity this list is a container's own, so it prints those rows
+   * at the stated figure and a line it does not hold — nothing stated, or a
+   * stated **0** — is not in that container and is not on its paper. Where
+   * none does — every list on file, and every single-container shipment
+   * nobody has filled the column in for — it prints every line at the
+   * invoice's own quantity, exactly as it always did.
+   * `services/packing.ts` owns both halves of that rule.
+   */
+  const rows = db.prepare('SELECT * FROM packing_list_items WHERE packing_list_id = ? ORDER BY sort_order, id').all(id) as Row[];
+  const containerWise = isContainerWise(rows);
   const items = goodsOnly(
-    (db.prepare('SELECT * FROM packing_list_items WHERE packing_list_id = ? ORDER BY sort_order, id').all(id) as Row[])
-      .map((it, i) => ({ ...it, color: invItems[i]?.color ?? '', total_pcs: invItems[i]?.total_pcs ?? null }))
+    rows
+      // Paired with the invoice line it packs **before** anything is dropped,
+      // so the colour and the fallback quantity still come from the right one.
+      .map((it, i) => ({ row: it, line: invItems[i] as Row | undefined }))
+      .filter(({ row }) => !containerWise || holdsLine(row))
+      .map(({ row, line }) => ({ ...row, color: line?.color ?? '', ...packedQuantity(row, line) }))
   );
   const pi = inv?.pi_id ? (db.prepare('SELECT number, date FROM proforma_invoices WHERE id = ?').get(inv.pi_id) as Row | undefined) : undefined;
 
@@ -2516,20 +2530,30 @@ export function buildPackingListPdf(id: number): TDocumentDefinitions {
 }
 
 /**
- * Commercial invoice followed by its packing list in one file — the pair that
+ * Commercial invoice followed by its packing lists in one file — the pair that
  * customs and the freight forwarder expect to receive together.
+ *
+ * **Every container's list, each on its own page** (2026-12-01, the client's
+ * own choice of the three shapes offered): this is the file that gets emailed
+ * to the buyer, so it covers the whole shipment. The alternatives were a
+ * picker and the first container only, and the second would have left
+ * containers out of a file whose name says *Invoice & Packing*.
+ *
+ * An invoice with no list at all is still the invoice alone, never an invoice
+ * followed by a page saying nothing — the rule this builder has always had.
  */
 export function buildInvoiceWithPackingPdf(invoiceId: number): TDocumentDefinitions {
-  const pl = db.prepare('SELECT id FROM packing_lists WHERE invoice_id = ?').get(invoiceId) as { id: number } | undefined;
+  const pls = db.prepare('SELECT id FROM packing_lists WHERE invoice_id = ? ORDER BY id').all(invoiceId) as { id: number }[];
   const invoice = buildInvoicePdf(invoiceId);
-  if (!pl) return invoice;
-  const packing = buildPackingListPdf(pl.id);
+  if (!pls.length) return invoice;
   return {
     ...invoice,
     content: [
       ...(invoice.content as Content[]),
-      { text: '', pageBreak: 'after' },
-      ...(packing.content as Content[]),
+      ...pls.flatMap((pl) => [
+        { text: '', pageBreak: 'after' } as Content,
+        ...(buildPackingListPdf(pl.id).content as Content[]),
+      ]),
     ],
   };
 }

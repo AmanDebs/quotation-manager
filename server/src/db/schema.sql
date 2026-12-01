@@ -697,8 +697,10 @@ CREATE TABLE IF NOT EXISTS packing_lists (
   -- The group entity issuing this document. Fixed at creation.
   company_id INTEGER NOT NULL DEFAULT 1 REFERENCES companies(id),
   shipping_marks TEXT NOT NULL DEFAULT '',
-  -- The container the whole list travelled in (2026-09-20): one list, one
-  -- container, and on an export it is mandatory.
+  -- The container this list travelled in (2026-09-20), mandatory on an
+  -- export. One list is still one container -- what changed on 2026-12-01 is
+  -- that an invoice has a **set** of them, one per container, each numbered
+  -- from its own series. See services/packing.ts.
   container_no TEXT NOT NULL DEFAULT '',
   -- How the consignment travelled, as the customs grid states it -- FCL, LCL,
   -- By Sea (2026-11-03). Blank falls back to the invoice's method of despatch
@@ -723,6 +725,13 @@ CREATE TABLE IF NOT EXISTS packing_list_items (
   description TEXT NOT NULL DEFAULT '',
   qty REAL,
   unit TEXT NOT NULL DEFAULT 'unit',
+  -- How much of this line is in **this container** (2026-12-01), in whatever
+  -- unit the line's own Quantity column prints: pieces on a piece basis,
+  -- kilos on a weight one, boxes on a box one. NULL is silence, and the rule
+  -- over it is per list rather than per row -- a list where no row states one
+  -- prints every line at the invoice's own quantity, which is every list on
+  -- file. See services/packing.ts, which owns both halves of that.
+  packed_qty REAL,
   packages TEXT NOT NULL DEFAULT '',
   dimensions TEXT NOT NULL DEFAULT '',
   gross_weight REAL NOT NULL DEFAULT 0,

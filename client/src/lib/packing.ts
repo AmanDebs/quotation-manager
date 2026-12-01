@@ -29,28 +29,40 @@ export interface PackedLine {
   is_charge?: number | boolean | null;
 }
 
-export function boxesOn(line: PackedLine): number | null {
-  if (line.packs != null && Number(line.packs) > 0) return Number(line.packs);
-  const pieces = piecesOrdered(line);
-  if (pieces == null || !line.pcs_per_pack) return null;
-  return pieces / Number(line.pcs_per_pack);
+/**
+ * Boxes on a line, or on **the part of it in one container** where `pieces`
+ * says so (2026-12-01). The line's own `packs` describes the whole line, so
+ * an override derives the count from the pieces instead — otherwise a
+ * container holding a third of a line would claim every carton of it.
+ */
+export function boxesOn(line: PackedLine, pieces?: number | null): number | null {
+  if (pieces == null && line.packs != null && Number(line.packs) > 0) return Number(line.packs);
+  const p = pieces ?? piecesOrdered(line);
+  if (p == null || !line.pcs_per_pack) return null;
+  return p / Number(line.pcs_per_pack);
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
 /** Net plus the carton allowance; `null` with no box count to charge it per. */
-export function grossFor(net: number, line: PackedLine): number | null {
-  const boxes = boxesOn(line);
+export function grossFor(net: number, line: PackedLine, pieces?: number | null): number | null {
+  const boxes = boxesOn(line, pieces);
   return boxes == null ? null : r2(net + BOX_TARE_KG * boxes);
 }
 
-export function packingWeights(line: PackedLine, weightGrams: number | null | undefined): { net: number; gross: number | null } | null {
+/**
+ * `pieces` is how much of the line is in **this container** where a
+ * container-wise packing list says so (2026-12-01); without it the whole
+ * line's, which is what a single-container shipment weighs and what every
+ * list on file is derived from.
+ */
+export function packingWeights(line: PackedLine, weightGrams: number | null | undefined, pieces?: number | null): { net: number; gross: number | null } | null {
   if (line.is_charge) return null;
   if (weightGrams == null || !(Number(weightGrams) > 0)) return null;
-  const pieces = piecesOrdered(line);
-  if (pieces == null) return null;
-  const net = r2((Number(weightGrams) * pieces) / 1000);
-  return { net, gross: grossFor(net, line) };
+  const p = pieces ?? piecesOrdered(line);
+  if (p == null) return null;
+  const net = r2((Number(weightGrams) * p) / 1000);
+  return { net, gross: grossFor(net, line, pieces) };
 }
 
 /**

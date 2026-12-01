@@ -474,24 +474,34 @@ const RULES: Rule[] = [
   })),
   {
     /*
-     * An export invoice's packing list names the container it travelled in
-     * (2026-09-20, the client: *"Packing list should be container wise,
-     * container number is mandatory"* — then, with a box per line in front
-     * of them, *"container no for the whole packing list"*: one list, one
-     * container). The packing list is the invoice's other half and has no
-     * approval of its own, so the rule sits on the invoice: it gates the
-     * approval, the invoice's PDF and the combined file, and the packing
-     * list's own PDF asks the same question of its invoice. Read from the
-     * list the sync wrote rather than the body, like every rule here. An
-     * invoice with no list yet (nothing saved) is not blocked — there is
-     * nothing to fill in. Export only: a domestic lorry has no container.
+     * **Every** packing list on an export invoice names the container it
+     * travelled in (2026-09-20, the client: *"Packing list should be
+     * container wise, container number is mandatory"* — then, with a box per
+     * line in front of them, *"container no for the whole packing list"*: one
+     * list, one container; and on 2026-12-01 an invoice gained a set of
+     * them, one per container, so the rule is asked of each). The packing
+     * list is the invoice's other half and has no approval of its own, so the
+     * rule sits on the invoice: it gates the approval, the invoice's PDF and
+     * the combined file, and the packing list's own PDF asks the same
+     * question of its invoice. Read from the lists the sync wrote rather than
+     * the body, like every rule here. An invoice with no list yet (nothing
+     * saved) is not blocked — there is nothing to fill in. Export only: a
+     * domestic lorry has no container.
+     *
+     * It names the lists that are blank rather than saying *the packing
+     * list*, which with three containers would not say which one to go and
+     * fill in — the Line 2, 4 shape the colour rule already uses.
      */
     key: 'pl_container', level: 'block', tables: ['commercial_invoices'], when: isExport,
     check: (d) => {
       const id = Number(d.row.id) || 0;
       if (!id) return null;
-      const pl = db.prepare('SELECT container_no FROM packing_lists WHERE invoice_id = ?').get(id) as { container_no: string } | undefined;
-      return pl && !text(pl.container_no) ? 'The packing list has no container number.' : null;
+      const pls = db.prepare('SELECT number, container_no FROM packing_lists WHERE invoice_id = ? ORDER BY id').all(id) as
+        { number: string; container_no: string }[];
+      const blank = pls.filter((pl) => !text(pl.container_no));
+      if (!blank.length) return null;
+      if (pls.length === 1) return 'The packing list has no container number.';
+      return `Packing list ${blank.map((pl) => pl.number).join(', ')} ${blank.length > 1 ? 'have' : 'has'} no container number.`;
     },
   },
   ...([

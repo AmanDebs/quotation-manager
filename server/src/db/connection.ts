@@ -235,6 +235,16 @@ addColumnIfMissing('packing_lists', 'invoice_reference', "TEXT NOT NULL DEFAULT 
 // method of despatch, which is exactly what printed before the column, so no
 // list already on file moves. No index: this is read one row at a time.
 addColumnIfMissing('packing_lists', 'shipment_type', "TEXT NOT NULL DEFAULT ''");
+/*
+ * How much of a line is in **this** container (2026-12-01, the client: *"The
+ * packing list should be container wise ... every container will have a
+ * different packing list"*). Nullable, and NULL on every row already on file
+ * -- which is what makes it safe: `services/packing.ts` reads a list with no
+ * row stating one as printing the invoice's own quantities, exactly as it did
+ * before the column existed. No index: it is read per list, and a list is
+ * bounded by the containers of one shipment.
+ */
+addColumnIfMissing('packing_list_items', 'packed_qty', 'REAL');
 addColumnIfMissing('quotations', 'freight', 'REAL NOT NULL DEFAULT 0');
 addColumnIfMissing('quotations', 'insurance', 'REAL NOT NULL DEFAULT 0');
 addColumnIfMissing('quotations', 'inco_terms', "TEXT NOT NULL DEFAULT ''");
