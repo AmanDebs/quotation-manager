@@ -10,7 +10,8 @@ import {
 import { fiscalYearRange } from '../src/services/numbering.js';
 import { scopeClause } from '../src/middleware/scope.js';
 import type { AuthedRequest } from '../src/middleware/auth.js';
-import { makeCustomer, makeUser, makeInvoice, makePayment } from './helpers/factory.js';
+import { makeCustomer, makeUser, makeInvoice, makeProforma, makePayment } from './helpers/factory.js';
+import { round2 } from '../src/services/totals.js';
 
 /**
  * The Reports page's four sheets. Most cases are about what each one leaves
@@ -244,6 +245,153 @@ describe('due', () => {
     db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run('Rumela', a);
     const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
     assert.deepEqual(g.undated.invoices.map((i) => i.spoc), ['Rumela']);
+  });
+
+  /*
+   * The columns the client's own format names (2026-12-04): CI date, CI
+   * Number, **PI ref**, Bill amount, **Collected**, Balance, **Shipment
+   * ETA**, Due date. Three of those were not on the row, and the cases below
+   * are mostly about what each must *not* say — a figure on a chasing sheet
+   * that is confidently wrong is worse than a column that is not there.
+   */
+
+  const setOrder = (id: number, orderId: number) =>
+    db.prepare('UPDATE commercial_invoices SET order_id = ? WHERE id = ?').run(orderId, id);
+
+  test('the PI ref is the proforma the invoice names', () => {
+    const c = makeCustomer('Named PI');
+    const proforma = pi(c, { total: 500 });
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 500, piId: proforma }); setDue(a, '2026-09-16');
+    const number = (db.prepare('SELECT number FROM proforma_invoices WHERE id = ?').get(proforma) as { number: string }).number;
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    assert.equal(g.invoices[0].pi_number, number);
+  });
+
+  /**
+   * The other arm, and the one a live book needs: an invoice raised through
+   * the prefill carries `pi_id`, and one raised before that was fixed
+   * (2026-09-10) or through the API carries the order alone — so the
+   * proforma is reached by its own `order_id` back-pointer, which is
+   * `ORDER_BEHIND_INVOICE` read the other way round.
+   */
+  test('else the proforma behind the order it bills', () => {
+    const c = makeCustomer('PI Via Order');
+    const o = order(c);
+    const proforma = pi(c, { orderId: o, total: 500 });
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 500 }); setOrder(a, o); setDue(a, '2026-09-16');
+    const number = (db.prepare('SELECT number FROM proforma_invoices WHERE id = ?').get(proforma) as { number: string }).number;
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    assert.equal(g.invoices[0].pi_number, number);
+  });
+
+  /**
+   * An invoice naming neither reads **blank**, and — the half worth pinning —
+   * it does not collect an unbooked proforma: a null `order_id` compared to a
+   * null `order_id` is unknown in SQL rather than a match, so an invoice with
+   * no order and a proforma with no order do not find each other.
+   */
+  test('and blank where the record names neither, never an unbooked proforma', () => {
+    const c = makeCustomer('No PI');
+    pi(c, { total: 500 });   // on file, booked into nothing
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 500 }); setDue(a, '2026-09-16');
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    assert.equal(g.invoices[0].pi_number, '');
+  });
+
+  /**
+   * **Collected is every rupee banked**, not the advance alone: money paid
+   * straight against the invoice plus the share of the proforma's advance it
+   * absorbed, which is `invoiceReceivable`'s `amount_received`. The tracker
+   * beside this one prints the advance by itself on purpose; a sheet headed
+   * *Collected* that read it would understate what the customer has paid.
+   */
+  test('Collected is what has been banked, the proforma’s advance included', () => {
+    const c = makeCustomer('Banked');
+    const proforma = makeProforma({ customerId: c, currency: 'USD', total: 1000 });
+    makePayment({ customerId: c, amount: 300, currency: 'USD', piId: proforma });
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000, piId: proforma }); setDue(a, '2026-09-16');
+    makePayment({ customerId: c, amount: 100, currency: 'USD', invoiceId: a });
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    const row = g.invoices[0];
+    assert.equal(row.collected, 400);
+    assert.equal(row.balance_due, 600);
+    // The row adds up, which is what somebody reading the three money columns does.
+    assert.equal(round2(row.grand_total - row.collected - row.credited), row.balance_due);
+  });
+
+  /**
+   * A credit note closes a balance **without anybody paying**, the rule
+   * `receivables.ts` states about reporting it beside what was received
+   * rather than inside it. So it is not Collected, and it rides the row as
+   * its own figure — the one term that would otherwise make Bill less
+   * Collected not equal the Balance printed beside them.
+   */
+  test('a credit note is not collected, and is carried so the row still adds up', () => {
+    const c = makeCustomer('Credited');
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000 }); setDue(a, '2026-09-16');
+    makePayment({ customerId: c, amount: 100, currency: 'USD', invoiceId: a });
+    db.prepare(
+      `INSERT INTO credit_notes (number, date, invoice_id, customer_id, company_id, currency, grand_total, approval_status)
+       VALUES ('CN/R-1', '2026-09-12', ?, ?, 1, 'USD', 200, 'approved')`
+    ).run(a, c);
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    const row = g.invoices[0];
+    assert.equal(row.collected, 100);
+    assert.equal(row.credited, 200);
+    assert.equal(row.balance_due, 700);
+    assert.equal(round2(row.grand_total - row.collected - row.credited), row.balance_due);
+  });
+
+  /**
+   * The ETA is a column of its own, not merely the due date's fallback: it
+   * rides a row whose due date was **typed**, which is the case that says
+   * the two cells answer different questions. It is the **latest** trip's,
+   * through `latestEta` — a consignment in two containers has arrived when
+   * the last box lands — so the column and the fallback beside it can never
+   * name different days.
+   */
+  test('the Shipment ETA is the latest trip’s, and rides a row whose due date was typed', () => {
+    const c = makeCustomer('Two Containers');
+    const o = order(c);
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000 }); setOrder(a, o); setDue(a, '2026-09-20');
+    for (const eta of ['2026-09-25', '2026-09-18']) {
+      db.prepare(`INSERT INTO despatches (order_id, date, invoice_id, eta) VALUES (?, '2026-09-06', ?, ?)`).run(o, a, eta);
+    }
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    const row = g.invoices[0];
+    assert.equal(row.eta, '2026-09-25');
+    // The typed date still wins the Due date column, and says it did.
+    assert.equal(row.due_date, '2026-09-20');
+    assert.equal(row.due_on_arrival, false);
+  });
+
+  /** A trip that states none leaves the cell blank rather than reading as today. */
+  test('and is blank where no trip states one', () => {
+    const c = makeCustomer('No ETA');
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16');
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    assert.equal(g.invoices[0].eta, '');
+  });
+
+  /**
+   * The customer's own line, like the two beside it, is over the **dated**
+   * invoices in the window — the ones the sheet is of — so it is exactly the
+   * sum of the rows printed under it.
+   */
+  test('the group’s Collected is its dated invoices’ added up', () => {
+    const c = makeCustomer('Group Collected');
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000 }); setDue(a, '2026-09-16');
+    makePayment({ customerId: c, amount: 100, currency: 'USD', invoiceId: a });
+    const b = makeInvoice({ customerId: c, currency: 'USD', total: 2000 }); setDue(b, '2026-09-17');
+    makePayment({ customerId: c, amount: 250, currency: 'USD', invoiceId: b });
+    // Beyond the window, so it is in none of the three figures.
+    const far = makeInvoice({ customerId: c, currency: 'USD', total: 4000 }); setDue(far, '2026-10-30');
+    makePayment({ customerId: c, amount: 900, currency: 'USD', invoiceId: far });
+    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
+    assert.equal(g.collected, 350);
+    assert.equal(g.collected, g.invoices.reduce((n, i) => n + i.collected, 0));
+    assert.equal(g.invoiced, 3000);
+    assert.equal(g.due, 2650);
   });
 });
 

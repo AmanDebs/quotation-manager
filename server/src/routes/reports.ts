@@ -134,23 +134,56 @@ function dueXlsx(res: Response, d: DueReport, currency: string, spoc: string) {
     const undated = g.undated.invoices.filter((i) => !spoc || i.spoc === spoc);
     if (!dated.length && !undated.length) continue;
     for (const i of [...dated, ...undated]) {
-      rows.push({ customer: g.customer_name, spoc: i.spoc, currency: g.currency, number: i.number, date: i.date, amount: i.grand_total, due: i.balance_due, due_date: i.due_date, basis: i.due_on_arrival ? 'on arrival' : '', days: i.days_to_due, status: status(i.colour) });
+      rows.push({
+        customer: g.customer_name, spoc: i.spoc, currency: g.currency,
+        date: i.date, number: i.number, pi: i.pi_number,
+        amount: i.grand_total, collected: i.collected, credited: i.credited, due: i.balance_due,
+        eta: i.eta, due_date: i.due_date, basis: i.due_on_arrival ? 'on arrival' : '',
+        days: i.days_to_due, status: status(i.colour),
+      });
     }
     const invoiced = spoc ? dated.reduce((n, i) => n + i.grand_total, 0) : g.invoiced;
+    // Collected follows the invoiced figure rather than the due one: both are
+    // over the **dated** invoices in the window, which is what this sheet is
+    // of, where the balance also counts the undated ones listed below them.
+    const collected = spoc ? dated.reduce((n, i) => n + i.collected, 0) : g.collected;
     const due = spoc
       ? [...dated, ...undated].reduce((n, i) => n + i.balance_due, 0)
       : g.due + g.undated.due;
-    rows.push({ customer: `${g.customer_name} Total`, spoc: '', currency: g.currency, number: '', date: '', amount: invoiced, due, due_date: '', basis: '', days: null, status: '' });
+    rows.push({
+      customer: `${g.customer_name} Total`, spoc: '', currency: g.currency,
+      date: '', number: '', pi: '', amount: invoiced, collected, credited: null, due,
+      eta: '', due_date: '', basis: '', days: null, status: '',
+    });
   }
+  /*
+   * The client's own column list, in their own words (2026-12-04): Customer
+   * name, CI date, CI Number, PI ref, Bill amount, Collected, Balance,
+   * Shipment ETA, Due date. SPOC and Currency keep their places beside the
+   * customer — the first is their instruction of 2026-11-16, and the second
+   * is what stops a flat file inviting somebody to add two currencies up.
+   *
+   * **Credited is a column here and a note on screen.** A credit note closes
+   * a balance without anybody paying, so on such a row Bill - Collected is
+   * not the Balance beside it; the file is read in Excel where a column
+   * costs nothing, while the page says it in grey under Collected rather
+   * than carrying an empty column for the rows that have none. The same
+   * split *Basis* already takes, a column here and an *on arrival* marker
+   * there.
+   */
   sendXlsx(res, 'Due', [
-    { header: 'Customer', value: (r) => String(r.customer) },
+    { header: 'Customer name', value: (r) => String(r.customer) },
     // Beside the customer, where the other three sheets' own SPOC column is.
     { header: 'SPOC', value: (r) => String(r.spoc ?? '') },
     { header: 'Currency', value: (r) => String(r.currency) },
-    { header: 'Invoice', value: (r) => String(r.number) },
-    { header: 'Invoice date', value: (r) => (r.date as string) || null, type: 'date' },
-    { header: 'Invoice amount', value: (r) => r.amount as number, type: 'money' },
-    { header: 'Due amount', value: (r) => r.due as number, type: 'money' },
+    { header: 'CI date', value: (r) => (r.date as string) || null, type: 'date' },
+    { header: 'CI Number', value: (r) => String(r.number) },
+    { header: 'PI ref', value: (r) => String(r.pi ?? '') },
+    { header: 'Bill amount', value: (r) => r.amount as number, type: 'money' },
+    { header: 'Collected', value: (r) => r.collected as number, type: 'money' },
+    { header: 'Credited', value: (r) => (r.credited as number | null), type: 'money' },
+    { header: 'Balance', value: (r) => r.due as number, type: 'money' },
+    { header: 'Shipment ETA', value: (r) => (r.eta as string) || null, type: 'date' },
     { header: 'Due date', value: (r) => (r.due_date as string) || null, type: 'date' },
     { header: 'Basis', value: (r) => String(r.basis) },
     { header: 'Days to due', value: (r) => (r.days as number | null), type: 'number' },

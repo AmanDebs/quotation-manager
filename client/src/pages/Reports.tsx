@@ -623,7 +623,7 @@ const DOT: Record<DueColour, string> = { red: 'bg-red-500', yellow: 'bg-amber-40
  * **One table, a block per currency**, the rule this page now follows: money
  * only adds up within one, so each block closes on its own Grand Total and
  * nothing is ever added across them. One table rather than a card each
- * because every block has the same six columns and the sheet is read down
+ * because every block has the same columns and the sheet is read down
  * them — see `PivotTable`, where a card each was tried and refused. The
  * legend is drawn once under the lot, being the same legend either way.
  */
@@ -650,6 +650,7 @@ function DueTable({ report, currencies, spoc, listUrl }: {
         ...g,
         invoices,
         invoiced: invoices.reduce((n, i) => n + i.grand_total, 0),
+        collected: invoices.reduce((n, i) => n + i.collected, 0),
         due: invoices.reduce((n, i) => n + i.balance_due, 0),
         undated: { count: undated.length, due: undated.reduce((n, i) => n + i.balance_due, 0), invoices: undated },
       };
@@ -674,12 +675,37 @@ function DueTable({ report, currencies, spoc, listUrl }: {
         <table className="w-full text-sm">
           <thead>
             <tr className={TH_CLASS}>
-              <th className="pb-2 pr-3">Customer / Invoice</th>
+              {/*
+                The client's own column list, in their own words (2026-12-04):
+                Customer name, CI date, CI Number, PI ref, Bill amount,
+                Collected, Balance, Shipment ETA, Due date.
+
+                Their customer name is the **group header** rather than a
+                column, which is where this sheet has carried it since it was
+                built from their own screenshot (2026-09-15, *"Customer
+                wise"*) — grouping is what gives each buyer a subtotal, and a
+                column repeating the name down every row would say the same
+                thing without one. The download is flat and does carry it per
+                row. So the first column is the row's identity: the customer
+                on a group line, the CI number on an invoice under it, which
+                is also why the number leads where their list has the date
+                first — the indent has to hang off something.
+
+                SPOC and Days are the two kept beyond their list. SPOC is
+                their own instruction of 2026-11-16; Days is what the red /
+                yellow / green is counting, and reading it off two dates in
+                your head down a column is how a fortnight's slip goes
+                unnoticed.
+              */}
+              <th className="pb-2 pr-3">Customer / CI Number</th>
               {/* Beside the customer, where the three pivots put theirs. */}
               <th className="pb-2 pr-3">SPOC</th>
-              <th className="pb-2 pr-3">Invoice date</th>
-              <th className="pb-2 pr-3 text-right">Invoice amount</th>
-              <th className="pb-2 pr-3 text-right">Due amount</th>
+              <th className="pb-2 pr-3">CI date</th>
+              <th className="pb-2 pr-3">PI ref</th>
+              <th className="pb-2 pr-3 text-right">Bill amount</th>
+              <th className="pb-2 pr-3 text-right">Collected</th>
+              <th className="pb-2 pr-3 text-right">Balance</th>
+              <th className="pb-2 pr-3">Shipment ETA</th>
               <th className="pb-2 pr-3">Due date</th>
               <th className="pb-2 pr-3 text-right">Days</th>
             </tr>
@@ -690,7 +716,7 @@ function DueTable({ report, currencies, spoc, listUrl }: {
             return [
               named ? (
                 <tbody key={`band|${currency}`}>
-                  <tr><td colSpan={7} className={BAND_CLASS}>{currency || '—'}</td></tr>
+                  <tr><td colSpan={10} className={BAND_CLASS}>{currency || '—'}</td></tr>
                 </tbody>
               ) : null,
               ...groups.map((g) => (
@@ -714,14 +740,16 @@ function DueTable({ report, currencies, spoc, listUrl }: {
                     </td>
                     <td />
                     <td />
+                    <td />
                     {/*
-                      These two figures are the **dated** invoices' — the ones
-                      that fall in the window, which is what the sheet is of —
-                      so with none of them an em-dash says *nothing is due in
-                      the window* where ₹0 would say *they owe nothing*, which
-                      the undated line below contradicts.
+                      These three figures are the **dated** invoices' — the
+                      ones that fall in the window, which is what the sheet is
+                      of — so with none of them an em-dash says *nothing is
+                      due in the window* where ₹0 would say *they owe
+                      nothing*, which the undated line below contradicts.
                     */}
                     <td className={num}>{g.invoices.length > 0 ? fmtMoneyRound(g.invoiced, currency) : <span className="text-slate-300">—</span>}</td>
+                    <td className={num}>{g.invoices.length > 0 ? fmtMoneyRound(g.collected, currency) : <span className="text-slate-300">—</span>}</td>
                     <td className={num}>
                       {g.invoices.length > 0 ? (
                         <Link
@@ -733,7 +761,7 @@ function DueTable({ report, currencies, spoc, listUrl }: {
                         </Link>
                       ) : <span className="text-slate-300">—</span>}
                     </td>
-                    <td colSpan={2} />
+                    <td colSpan={3} />
                   </tr>
                   {g.invoices.map((inv) => (
                     <tr key={inv.id} className={inv.colour ? TINT[inv.colour] : ''}>
@@ -744,8 +772,44 @@ function DueTable({ report, currencies, spoc, listUrl }: {
                       {/* Blank recedes rather than reading as a fault — the em-dash rule. */}
                       <td className="whitespace-nowrap py-1.5 pr-3">{inv.spoc || <span className="text-slate-300">—</span>}</td>
                       <td className="whitespace-nowrap py-1.5 pr-3">{fmtDate(inv.date)}</td>
+                      {/*
+                        The proforma the buyer ordered against. An em-dash
+                        where the record names none — which is every invoice
+                        raised straight from an order on a book with no
+                        proforma behind it, an absence rather than a fault.
+                      */}
+                      <td className="whitespace-nowrap py-1.5 pr-3">{inv.pi_number || <span className="text-slate-300">—</span>}</td>
                       <td className={num}>{fmtMoney(inv.grand_total, currency)}</td>
+                      <td className={num}>
+                        {fmtMoney(inv.collected, currency)}
+                        {/*
+                          A credit note closes a balance without anybody
+                          paying, so on such a row Bill - Collected is not the
+                          Balance beside it. Said here rather than in a column
+                          of its own: credit notes left the sidebar on
+                          2026-09-20 and a note already on file still credits
+                          its invoice, so this is a rare row and an empty
+                          column on every other one would be width spent on
+                          nothing. The download carries it as a column, a
+                          spreadsheet having no room for a grey second line.
+                        */}
+                        {inv.credited > 0 && (
+                          <div
+                            className="text-xs font-normal text-slate-400"
+                            title="Credited back by a credit note — the balance moved, but nobody paid it"
+                          >
+                            {fmtMoney(inv.credited, currency)} credited
+                          </div>
+                        )}
+                      </td>
                       <td className={`${num} font-semibold`}>{fmtMoney(inv.balance_due, currency)}</td>
+                      {/*
+                        When the goods land. The same date the column beside
+                        it falls back to on an invoice nobody typed a due date
+                        for — one rule, `latestEta`, so the two can never name
+                        different days.
+                      */}
+                      <td className="whitespace-nowrap py-1.5 pr-3">{inv.eta ? fmtDate(inv.eta) : <span className="text-slate-300">—</span>}</td>
                       <td className="whitespace-nowrap py-1.5 pr-3">
                         {fmtDate(inv.due_date)}
                         {inv.due_on_arrival && <span className="ml-1 text-xs opacity-70">on arrival</span>}
@@ -760,24 +824,25 @@ function DueTable({ report, currencies, spoc, listUrl }: {
                   ))}
                   {g.undated.count > 0 && (
                     <tr className="text-slate-500">
-                      <td className="py-1.5 pl-6 pr-3" colSpan={4}>
+                      <td className="py-1.5 pl-6 pr-3" colSpan={6}>
                         No due date recorded:{' '}
                         {g.undated.invoices.map((inv, i) => (
                           <span key={inv.id}>{i > 0 && ', '}<Link to={`/invoices/${inv.id}`} className="hover:underline">{inv.number}</Link></span>
                         ))}
                       </td>
                       <td className={num}>{fmtMoney(g.undated.due, currency)}</td>
-                      <td colSpan={2} className="py-1.5 pr-3 text-xs">set a due date on the invoice, or an ETA on its dispatch</td>
+                      <td colSpan={3} className="py-1.5 pr-3 text-xs">set a due date on the invoice, or an ETA on its dispatch</td>
                     </tr>
                   )}
                 </tbody>
               )),
               <tbody key={`total|${currency}`}>
                 <tr className="border-t-2 border-slate-300 font-semibold">
-                  <td className="py-2 pr-3" colSpan={3}>Grand Total{named ? ` — ${currency || '—'}` : ''}</td>
+                  <td className="py-2 pr-3" colSpan={4}>Grand Total{named ? ` — ${currency || '—'}` : ''}</td>
                   <td className={num}>{fmtMoneyRound(sum((g) => g.invoiced), currency)}</td>
+                  <td className={num}>{fmtMoneyRound(sum((g) => g.collected), currency)}</td>
                   <td className={num}>{fmtMoneyRound(sum((g) => g.due), currency)}</td>
-                  <td colSpan={2} />
+                  <td colSpan={3} />
                 </tr>
               </tbody>,
             ];
@@ -789,6 +854,7 @@ function DueTable({ report, currencies, spoc, listUrl }: {
         <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.yellow}`} />Yellow — due within 7 days</span>
         <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.green}`} />Green — due in 8 to 14 days</span>
         <span>Window to {fmtDate(report.until)}. Due date is the one typed on the invoice, else the shipment's ETA.</span>
+        <span>Collected is what has been banked — the proforma's advance included.</span>
       </p>
     </div>
   );

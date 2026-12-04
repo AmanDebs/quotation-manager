@@ -103,14 +103,28 @@ export function trackerStatus(balanceDue: number): TrackerStatus {
 }
 
 /**
- * The due date shown: the typed one, else the latest ETA among the trips —
- * *latest* because the balance on a consignment shipped in two containers
- * falls due when the goods have all arrived, not when the first box lands.
+ * When the goods land: the **latest** ETA among the trips, because a
+ * consignment shipped in two containers has arrived when the last box lands
+ * rather than the first. Blank where no trip states one.
+ *
+ * One function because two readers want the same date: the due date falls
+ * back to it here, and the Due sheet prints it as a column of its own
+ * (*Shipment ETA*). Read twice, the two cells on one row could come to name
+ * different days, which is the disagreement this codebase refuses.
+ */
+export function latestEta(shipments: { eta: string }[]): string {
+  return shipments.map((s) => String(s.eta ?? '').trim()).filter(Boolean).sort().at(-1) ?? '';
+}
+
+/**
+ * The due date shown: the typed one, else the shipment's ETA — the real
+ * export file states a due date on 29 of 40 rows and on 24 of those it *is*
+ * the ETA, so the fallback is the majority reading rather than a guess.
  */
 export function dueDateOf(typed: string, shipments: { eta: string }[]): { due_date: string; due_on_arrival: boolean } {
   const t = String(typed ?? '').trim();
   if (t) return { due_date: t, due_on_arrival: false };
-  const eta = shipments.map((s) => String(s.eta ?? '').trim()).filter(Boolean).sort().at(-1) ?? '';
+  const eta = latestEta(shipments);
   return { due_date: eta, due_on_arrival: eta !== '' };
 }
 

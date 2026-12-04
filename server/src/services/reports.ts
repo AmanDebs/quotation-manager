@@ -3,7 +3,7 @@ import { ORDER_JOB_END } from './production.js';
 import { round2 } from './totals.js';
 import { monthsBetween, addDaysIso } from './months.js';
 import { STATUS_SQL, statusSqlFor } from './proformaStatus.js';
-import { trackerRows, type InvoiceHead, type TrackerRow } from './invoiceTracker.js';
+import { trackerRows, latestEta, type InvoiceHead, type TrackerRow } from './invoiceTracker.js';
 
 /**
  * The Reports page: four of the desk's own pivot sheets, derived on read
@@ -230,6 +230,46 @@ export interface DueInvoice {
    * invoices can be two people's to chase.
    */
   spoc: string;
+  /**
+   * The proforma behind it — the sheet's **PI ref**, which is the number the
+   * buyer ordered against and quotes back, where the invoice number is ours
+   * (2026-12-04, the client, with the column list for this sheet).
+   *
+   * The invoice's own `pi_id`, else backwards through the order it bills, by
+   * the proforma's `order_id` back-pointer — `ORDER_BEHIND_INVOICE` read the
+   * other way round, since an order has no `pi_id` and the link lives on the
+   * proforma. Blank where the record names neither, never a guess.
+   */
+  pi_number: string;
+  /**
+   * What has actually been banked against it — `invoiceReceivable`'s
+   * `amount_received`, which is money paid directly **plus** the share of the
+   * proforma's advance this invoice absorbed. The sheet's *Collected*.
+   *
+   * A credit note is deliberately **not** in it, though it closes a balance:
+   * an invoice settled by credit note has been paid by nobody, which is the
+   * rule `receivables.ts` states about reporting `credited` beside `received`
+   * rather than inside it. So `grand_total - collected - credited =
+   * balance_due`, and `credited` rides the row so the screen can print the
+   * one term that would otherwise make the subtraction not add up.
+   */
+  collected: number;
+  credited: number;
+  /**
+   * When the goods land — the latest ETA among the trips billed under this
+   * invoice, through `latestEta`, so this and the due date beside it cannot
+   * name different days. Blank on a trip that states none, and on the
+   * domestic lorries this book raised before the invoice became export-only.
+   *
+   * **Not gated on `dispatch`**, unlike `TrackerRow.shipments`: the due date
+   * in the next column has *been* this ETA on an undated invoice since
+   * 2026-09-15, printed with *on arrival* beside it, so the date already
+   * reaches this sheet. Gating the column while leaving the fallback open
+   * would be half a rule. It costs nothing either way under the matrix as it
+   * stands — the sheet is `payment: full`, which is the super admin and Sales
+   * alone, and both of those hold `dispatch`.
+   */
+  eta: string;
   due_date: string; due_on_arrival: boolean;
   /** Negative when overdue; null when there is no due date to count to. */
   days_to_due: number | null;
@@ -239,7 +279,7 @@ export interface DueInvoice {
 export interface DueGroup {
   customer_id: number; customer_name: string; currency: string;
   /** Over the dated invoices in the window only. */
-  invoiced: number; due: number;
+  invoiced: number; collected: number; due: number;
   invoices: DueInvoice[];
   /** Owing money, with neither a typed due date nor a shipment ETA — listed, never dropped. */
   undated: { count: number; due: number; invoices: DueInvoice[] };
@@ -284,32 +324,57 @@ export function dueReport(f: ReportFilter, today: string, windowDays = 14): DueR
   const heads = db.prepare(
     `SELECT i.id, i.number, i.date, i.customer_id, COALESCE(c.name, '') AS customer_name,
             i.currency, i.is_export, i.grand_total, i.due_date,
-            COALESCE(i.prepared_by, '') AS spoc
+            COALESCE(i.prepared_by, '') AS spoc,
+            COALESCE(
+              (SELECT p.number FROM proforma_invoices p WHERE p.id = i.pi_id),
+              -- The order's own proforma, by its back-pointer. An invoice raised
+              -- through the prefill carries pi_id and never reaches this arm; one
+              -- raised before that was fixed (2026-09-10), or through the API,
+              -- carries the order alone. A null i.order_id matches nothing rather
+              -- than every unbooked proforma, SQL comparing NULL to NULL as
+              -- unknown; LIMIT 1 makes the answer total rather than leaning on the
+              -- one-order-per-proforma guard to keep it single.
+              (SELECT p.number FROM proforma_invoices p WHERE p.order_id = i.order_id ORDER BY p.id LIMIT 1),
+              ''
+            ) AS pi_number
        FROM commercial_invoices i LEFT JOIN customers c ON c.id = i.customer_id
        ${q.where}
       ORDER BY i.date, i.id`
-  ).all(...(q.params as never[])) as unknown as (InvoiceHead & { spoc: string })[];
+  ).all(...(q.params as never[])) as unknown as (InvoiceHead & { spoc: string; pi_number: string })[];
   /*
    * Carried beside the tracker's own rows rather than added to `InvoiceHead`:
-   * `trackerRows` owns what a receivable is, and the SPOC is this sheet's
-   * column — widening that type would put it on the Receivables tracker too,
-   * which is a different screen nobody asked about.
+   * `trackerRows` owns what a receivable is, and these two are this sheet's
+   * columns — widening that type would put them on the Receivables tracker
+   * too, which is a different screen nobody asked about.
    */
   const spocOf = new Map(heads.map((h) => [h.id, String(h.spoc ?? '').trim()]));
+  const piOf = new Map(heads.map((h) => [h.id, String(h.pi_number ?? '').trim()]));
   const until = addDaysIso(today, windowDays);
   const groups = new Map<string, DueGroup>();
   const groupFor = (r: TrackerRow) => {
     const key = `${r.customer_id}|${r.currency}`;
     let g = groups.get(key);
     if (!g) {
-      g = { customer_id: r.customer_id, customer_name: r.customer_name, currency: r.currency, invoiced: 0, due: 0, invoices: [], undated: { count: 0, due: 0, invoices: [] } };
+      g = { customer_id: r.customer_id, customer_name: r.customer_name, currency: r.currency, invoiced: 0, collected: 0, due: 0, invoices: [], undated: { count: 0, due: 0, invoices: [] } };
       groups.set(key, g);
     }
     return g;
   };
-  for (const r of trackerRows(heads, false)) {
+  /*
+   * Asked **with** its shipments, where this read them and threw them away:
+   * the ETA is a column of this sheet now, and `shipmentsByInvoice` runs
+   * either way (the due date falls back to it), so the flag costs one field
+   * on the row rather than a second query.
+   */
+  for (const r of trackerRows(heads, true)) {
     if (r.balance_due <= 0) continue;
-    const base = { id: r.id, number: r.number, date: r.date, grand_total: r.grand_total, balance_due: r.balance_due, spoc: spocOf.get(r.id) ?? '', due_date: r.due_date, due_on_arrival: r.due_on_arrival };
+    const base = {
+      id: r.id, number: r.number, date: r.date, grand_total: r.grand_total,
+      collected: r.amount_received, credited: r.credited, balance_due: r.balance_due,
+      spoc: spocOf.get(r.id) ?? '', pi_number: piOf.get(r.id) ?? '',
+      eta: latestEta(r.shipments ?? []),
+      due_date: r.due_date, due_on_arrival: r.due_on_arrival,
+    };
     if (!r.due_date) {
       const g = groupFor(r);
       g.undated.count += 1;
@@ -321,6 +386,7 @@ export function dueReport(f: ReportFilter, today: string, windowDays = 14): DueR
     const days = daysBetween(today, r.due_date);
     const g = groupFor(r);
     g.invoiced = round2(g.invoiced + r.grand_total);
+    g.collected = round2(g.collected + r.amount_received);
     g.due = round2(g.due + r.balance_due);
     g.invoices.push({ ...base, days_to_due: days, colour: days == null ? null : dueColour(days) });
   }

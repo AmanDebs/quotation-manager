@@ -1423,11 +1423,20 @@ export interface DueInvoice {
   id: number; number: string; date: string; grand_total: number; balance_due: number;
   /** The invoice's Prepared By — the sheet's SPOC column, a fact per invoice. */
   spoc: string;
+  /** The proforma behind it — what the buyer ordered against. Blank where the record names none. */
+  pi_number: string;
+  /** Banked against it: money paid directly plus the advance this invoice absorbed. */
+  collected: number;
+  /** Credited back by a credit note — not collected, and the term that makes Bill - Collected - this = Balance. */
+  credited: number;
+  /** The latest ETA among the trips billed under it. Blank where none states one. */
+  eta: string;
   due_date: string; due_on_arrival: boolean; days_to_due: number | null; colour: DueColour | null;
 }
 export interface DueGroup {
   customer_id: number; customer_name: string; currency: string;
-  invoiced: number; due: number; invoices: DueInvoice[];
+  /** All three are over the dated invoices in the window. */
+  invoiced: number; collected: number; due: number; invoices: DueInvoice[];
   undated: { count: number; due: number; invoices: DueInvoice[] };
 }
 export interface DueReport { today: string; window_days: number; until: string; groups: DueGroup[]; undated_count: number }
