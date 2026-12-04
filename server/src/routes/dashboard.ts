@@ -566,7 +566,10 @@ dashboardRouter.get('/', (req: AuthedRequest, res) => {
     if (!allows(req, 'payment')) return {};
     const d = dueReport({ scope, companyId }, today, 7);
     let overdue = 0; let soon = 0;
-    for (const g of d.groups) for (const i of g.invoices) { if (i.colour === 'red') overdue += 1; else soon += 1; }
+    // An invoice with no due date is on that sheet and is neither of these:
+    // nobody has said when it falls due, so it is not overdue and not due
+    // this week. It is counted by currency on the money card below instead.
+    for (const i of d.rows) { if (i.colour === 'red') overdue += 1; else if (i.colour) soon += 1; }
     return { invoicesOverdue: overdue, invoicesDueThisWeek: soon };
   };
 
@@ -740,15 +743,12 @@ dashboardRouter.get('/', (req: AuthedRequest, res) => {
     };
     for (const r of receivables) row(r.currency).outstanding = r.outstanding;
     const due = dueReport({ scope, companyId }, today, 7);
-    for (const g of due.groups) {
-      for (const i of g.invoices) {
-        const r = row(g.currency);
-        if (i.colour === 'red') { r.overdue_amount += i.balance_due; r.overdue_count += 1; }
-        else { r.due_week_amount += i.balance_due; r.due_week_count += 1; }
-      }
-      const r = row(g.currency);
-      r.undated_amount += g.undated.due;
-      r.undated_count += g.undated.count;
+    for (const i of due.rows) {
+      const r = row(i.currency);
+      // No due date is its own bucket, which the row says by having no colour.
+      if (i.colour === null) { r.undated_amount += i.balance_due; r.undated_count += 1; }
+      else if (i.colour === 'red') { r.overdue_amount += i.balance_due; r.overdue_count += 1; }
+      else { r.due_week_amount += i.balance_due; r.due_week_count += 1; }
     }
     // Held = banked against the proformas, less what the invoices absorbed.
     const applied = advanceAppliedByInvoice();

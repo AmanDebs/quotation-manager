@@ -78,7 +78,7 @@ export interface Facet {
 }
 
 /** Is this a column the build knows? A link naming one it does not is ignored. */
-export function isColumnOf<K extends string>(specs: ColumnSpecs<K>, v: unknown): v is K {
+export function isColumnOf<K extends string>(specs: Readonly<Record<K, unknown>>, v: unknown): v is K {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(specs, v);
 }
 
@@ -154,7 +154,14 @@ export function columnWhere<K extends string>(
  */
 export function readColumnFilters<K extends string>(
   query: Record<string, unknown>,
-  specs: ColumnSpecs<K>,
+  /*
+   * Only the **kind** and the key, never the SQL: the Due sheet's columns are
+   * read off a computed row rather than off a table (`DUE_FILTERABLE`), and
+   * the part worth sharing is this reader's own — that a tick list is newline
+   * separated, and that present-and-empty is not absent. A spec carrying SQL
+   * as well satisfies this, so every other list passes its own unchanged.
+   */
+  specs: Readonly<Record<K, { kind: FilterKind; param?: string }>>,
 ): ColumnFilterSet<K> {
   const values: ColumnFilterSet<K>['values'] = {};
   const from: ColumnFilterSet<K>['from'] = {};

@@ -1420,7 +1420,10 @@ export interface DispatchReport extends ReportPivot { from: string; to: string }
 
 export type DueColour = 'red' | 'yellow' | 'green';
 export interface DueInvoice {
-  id: number; number: string; date: string; grand_total: number; balance_due: number;
+  id: number; number: string; date: string;
+  /** Whose it is — on the row rather than over a block of them, since 2026-12-04. */
+  customer_id: number; customer_name: string; currency: string;
+  grand_total: number; balance_due: number;
   /** The invoice's Prepared By — the sheet's SPOC column, a fact per invoice. */
   spoc: string;
   /** The proforma behind it — what the buyer ordered against. Blank where the record names none. */
@@ -1433,13 +1436,13 @@ export interface DueInvoice {
   eta: string;
   due_date: string; due_on_arrival: boolean; days_to_due: number | null; colour: DueColour | null;
 }
-export interface DueGroup {
-  customer_id: number; customer_name: string; currency: string;
-  /** All three are over the dated invoices in the window. */
-  invoiced: number; collected: number; due: number; invoices: DueInvoice[];
-  undated: { count: number; due: number; invoices: DueInvoice[] };
+export interface DueReport {
+  today: string; window_days: number; until: string;
+  /** One row per invoice, customer-wise — a buyer's rows adjacent, undated last. */
+  rows: DueInvoice[];
+  /** How many of those have no due date at all. */
+  undated_count: number;
 }
-export interface DueReport { today: string; window_days: number; until: string; groups: DueGroup[]; undated_count: number }
 
 /**
  * How fast a product is made, and where that figure came from — the screen

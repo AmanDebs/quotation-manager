@@ -6,7 +6,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type {
-  ReportPivot, DispatchReport, DueReport, DueGroup, DueColour,
+  ReportPivot, DispatchReport, DueReport, DueInvoice, DueColour,
   BookReport, BookDoc, PriceHistory, PriceSeries, PricePoint, Customer, Product,
 } from '../types';
 import {
@@ -20,6 +20,8 @@ import { useCompanies } from '../components/CompanySelect';
 import { useCan } from '../App';
 import { fmtMoney, fmtMoneyRound, fmtQty, fmtRate, rateBasis, fmtDate, fiscalYearRange, monthLabel, monthEnd, MONTHS } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
+import { ColumnFilter, FilteredByStrip } from '../components/ColumnFilter';
+import { useColumnFilters, type ColumnFilterSpec, type ColumnFilters } from '../lib/useColumnFilters';
 import { OrderPivot } from '../components/OrderPivot';
 import type { ProductionPivot, RunSetup } from '../types';
 
@@ -139,6 +141,12 @@ export default function ReportsPage() {
   // SPOC filter, and a subtotal line per SPOC when nobody is chosen.
   const [spoc, setSpoc] = useUrlFilter('spoc');
   const [subtotals, setSubtotals] = useUrlFilter('subtotals');
+  /*
+   * The Due sheet's header filters, held in the URL like every other list's —
+   * so a narrowed sheet is a link somebody can send, and so the **download
+   * holds what the screen holds** by the same keys reaching both.
+   */
+  const dueColumns = useColumnFilters(DUE_FILTERS);
   // Customer or country, on the Sales book alone. In the URL like every
   // other filter here, so a grouping is a link somebody can send.
   const [by, setBy] = useUrlFilter('by');
@@ -187,6 +195,14 @@ export default function ReportsPage() {
     if (to) params.set('to', to);
   }
   if (view === 'book' && by) params.set('by', by);
+  /*
+   * Server-side, unlike the SPOC picker on the sheets beside this one — and
+   * it has to be: half of what this sheet prints (*Collected*, *Balance*,
+   * the due date) comes out of the payment walk rather than off a column, so
+   * the rows are computed and then narrowed, in one place. The tick lists
+   * are measured there too, over every *other* filter.
+   */
+  if (view === 'due') for (const [k, v] of dueColumns.params) params.set(k, v);
   if (view === 'production') {
     // The window the boxes are showing, whether or not it was typed — a
     // default the form draws has to be the one the server answers.
@@ -260,9 +276,9 @@ export default function ReportsPage() {
       ? priceData.series.flatMap((s) => s.points.map((p) => ({ currency: p.currency })))
       : !data || view === 'book' || view === 'price-history' || view === 'production'
         ? []
-        : 'groups' in data
-          ? (data as DueReport).groups
-          : (data as ReportPivot | DispatchReport).rows;
+        // The Due sheet's rows carry their own currency since they went flat,
+        // so these three read alike rather than through a discriminator.
+        : (data as ReportPivot | DispatchReport | DueReport).rows;
   // Every currency present, biggest book first — each gets its own block.
   const present = currenciesByWeight(currencyRows);
   /*
@@ -271,11 +287,9 @@ export default function ReportsPage() {
    * groups' own invoices — one list, so the picker offers exactly who is on
    * the sheet in front of it whichever sheet that is.
    */
-  const spocs = !data || view === 'book' || view === 'price-history' || view === 'production'
+  const spocs = !data || view === 'book' || view === 'price-history' || view === 'production' || view === 'due'
     ? []
-    : 'groups' in data
-      ? [...new Set((data as DueReport).groups.flatMap((g) => [...g.invoices, ...g.undated.invoices]).map((i) => i.spoc))].sort()
-      : [...new Set((data as ReportPivot | DispatchReport).rows.map((r) => r.spoc))].sort();
+    : [...new Set((data as ReportPivot | DispatchReport).rows.map((r) => r.spoc))].sort();
   /*
    * No `currency` on the download: the sheet shows every currency now, and
    * the route's own rule is that without one every row goes with its currency
@@ -289,7 +303,7 @@ export default function ReportsPage() {
      * every export here is written to. So it rides the download href alone.
      */
     const q = new URLSearchParams(query);
-    if (spoc && view !== 'book' && view !== 'price-history') q.set('spoc', spoc);
+    if (spoc && view !== 'book' && view !== 'price-history' && view !== 'due') q.set('spoc', spoc);
     return `/api/reports/${view}/export${q.toString() ? `?${q}` : ''}`;
   })();
 
@@ -403,13 +417,14 @@ export default function ReportsPage() {
           </>
         )}
         {/*
-          Offered on the Due list too since its rows carry a SPOC: a column
-          somebody can read and not filter by, on a page where every other
-          sheet's does, is the odd control out. The **subtotal** tick below
-          is still not — that regroups a pivot's rows by person, which is
-          `PivotTable`'s own shape and not this customer-wise list's.
+          Not on the Due sheet, which has a **SPOC funnel in its own heading**
+          since 2026-12-04 — two controls over one fact is how the two come to
+          disagree, and the funnel is the one on the column it filters. It was
+          drawn here for the fortnight between that column arriving and its
+          filter; a `?view=due&spoc=` link saved in that time is ignored, the
+          rule this page follows about every key it no longer reads.
         */}
-        {spocs.length > 0 && (
+        {view !== 'due' && spocs.length > 0 && (
           <Select className="w-40" value={spoc} onChange={(e) => setSpoc(e.target.value)}>
             <option value="">All SPOCs</option>
             {spocs.map((s) => <option key={s} value={s}>{s || '— none —'}</option>)}
@@ -419,6 +434,19 @@ export default function ReportsPage() {
           <label className="flex items-center gap-1.5 text-sm text-slate-600">
             <input type="checkbox" checked={subtotals === '1'} onChange={(e) => setSubtotals(e.target.checked ? '1' : '')} />
             Subtotal per SPOC
+          </label>
+        )}
+        {/*
+          What the customer header used to give, kept as a tick rather than
+          lost when the sheet went flat (2026-12-04). Off by default, which is
+          what was asked for; the **download is flat either way**, a Total line
+          among the rows being the one thing that gets in the way of pivoting
+          the file in Excel — which is what their own spreadsheet is for.
+        */}
+        {view === 'due' && (
+          <label className="flex items-center gap-1.5 text-sm text-slate-600">
+            <input type="checkbox" checked={subtotals === '1'} onChange={(e) => setSubtotals(e.target.checked ? '1' : '')} />
+            Subtotal per customer
           </label>
         )}
         {/*
@@ -513,7 +541,14 @@ export default function ReportsPage() {
       ) : view === 'book' ? (
         <BookTable report={data as BookReport} currencies={present} listUrl={listUrl} />
       ) : view === 'due' ? (
-        <DueTable report={data as DueReport} currencies={present} spoc={spoc} listUrl={listUrl} />
+        <DueTable
+          report={data as DueReport}
+          currencies={present}
+          columns={dueColumns}
+          facetQuery={query}
+          subtotals={subtotals === '1'}
+          listUrl={listUrl}
+        />
       ) : (
         <Pivot view={view} data={data as ReportPivot | DispatchReport} currencies={present} spoc={spoc} subtotals={!spoc && subtotals === '1'} listUrl={listUrl} />
       )}
@@ -614,234 +649,303 @@ const TINT: Record<DueColour, string> = {
 };
 const DOT: Record<DueColour, string> = { red: 'bg-red-500', yellow: 'bg-amber-400', green: 'bg-green-500' };
 
+/** What the Days column prints a row as, and what its tick list offers. */
+const DUE_STATUS_LABEL: Record<string, string> = {
+  red: 'Overdue',
+  yellow: 'Due within 7 days',
+  green: 'Due in 8 to 14 days',
+  none: 'No due date',
+};
+
 /**
- * Customer-wise: a header line per customer with what is invoiced and what
- * is due, then each invoice tinted by how close its due date is. The colours
- * are the client's own — red once the date has passed, yellow for the week in
- * front of it, green for the week after.
+ * The sheet's header filters — **every column**, the way the proforma list
+ * does it (2026-12-04, the client: *"similar option to filter like in PI"*).
  *
- * **One table, a block per currency**, the rule this page now follows: money
- * only adds up within one, so each block closes on its own Grand Total and
- * nothing is ever added across them. One table rather than a card each
- * because every block has the same columns and the sheet is read down
- * them — see `PivotTable`, where a card each was tried and refused. The
- * legend is drawn once under the lot, being the same legend either way.
+ * The keys and the labels are the server's `DUE_FILTERABLE`, so a funnel and
+ * the rows it narrows are one description rather than two. *Status* is drawn
+ * on the **Days** heading, which is the column that prints it in words — and
+ * it is the one way to ask for the invoices with no due date at all, a blank
+ * date falling in no range by `columnWhere`'s own rule.
  */
-function DueTable({ report, currencies, spoc, listUrl }: {
+const DUE_FILTERS: ColumnFilterSpec[] = [
+  { key: 'customer', label: 'Customer name', kind: 'values' },
+  { key: 'spoc', label: 'SPOC', kind: 'values' },
+  { key: 'date', label: 'CI date', kind: 'dates' },
+  { key: 'number', label: 'CI Number', kind: 'values' },
+  { key: 'pi_number', label: 'PI ref', kind: 'values' },
+  { key: 'amount', label: 'Bill amount', kind: 'numbers' },
+  { key: 'collected', label: 'Collected', kind: 'numbers' },
+  { key: 'balance', label: 'Balance', kind: 'numbers' },
+  { key: 'eta', label: 'Shipment ETA', kind: 'dates' },
+  { key: 'due_date', label: 'Due date', kind: 'dates' },
+  { key: 'status', label: 'Days', kind: 'values', labels: DUE_STATUS_LABEL },
+];
+
+/** Customer-wise, in the order the rows already arrive in. */
+function byCustomer(rows: DueInvoice[]): { id: number; name: string; rows: DueInvoice[] }[] {
+  const out: { id: number; name: string; rows: DueInvoice[] }[] = [];
+  for (const r of rows) {
+    const last = out[out.length - 1];
+    if (last && last.id === r.customer_id) last.rows.push(r);
+    else out.push({ id: r.customer_id, name: r.customer_name, rows: [r] });
+  }
+  return out;
+}
+
+/**
+ * Every invoice still owing money that is overdue or falls due within two
+ * weeks — **one row per invoice, the customer on each of them** (2026-12-04,
+ * the client with their own spreadsheet header beside this sheet: *"I need
+ * customer wise in line and similar option to filter like in PI"*).
+ *
+ * It was a customer **header** with its invoices indented under it, which is
+ * where their first screenshot put it (2026-09-15, *"Customer wise – Total
+ * invoice amount and due amount with date"*). Flat, it is their own column
+ * list in their own order and **every column carries a filter** — which is
+ * what a header spanning the table cannot do, and is the half of the ask that
+ * decides the shape. The rows are still sorted by customer, so a buyer's are
+ * adjacent and still read in the order they want chasing.
+ *
+ * **What the grouping bought is a tick rather than a loss.** *Subtotal per
+ * customer* draws the per-buyer lines back, with the Receivables link on the
+ * balance where it has always been. Off by default, which is what was asked.
+ *
+ * **An undated invoice is an ordinary row now**, carrying em-dashes where the
+ * dates would be, rather than a line of its own under the customer — so the
+ * figures under the table are exactly the rows above them, where the screen
+ * used to total the dated ones and the download the lot. The Days filter
+ * offers *No due date* as the way to ask for precisely these.
+ *
+ * **One table, a block per currency**, the rule this page follows: money only
+ * adds up within one, so each block closes on its own Grand Total and nothing
+ * is ever added across them.
+ */
+function DueTable({ report, currencies, columns, facetQuery, subtotals, listUrl }: {
   report: DueReport;
   currencies: string[];
-  /** One person's invoices only; blank means everybody. */
-  spoc: string;
+  columns: ColumnFilters;
+  /** Every filter the sheet is under, so a tick list offers reachable values only. */
+  facetQuery: string;
+  /** Draw the per-customer lines the grouping used to give. */
+  subtotals: boolean;
   listUrl: (path: string, extra?: Record<string, string>) => string;
 }) {
-  /*
-   * Narrowed to one person, **the figures narrow with the rows**: a
-   * customer's line is the sum of the invoices under it, so filtering the
-   * rows and leaving the total alone would print a figure over invoices the
-   * table does not show. The server answers with everything and the page
-   * narrows, the rule the three pivots beside this already follow — and a
-   * customer left with nothing is dropped rather than drawn empty.
-   */
-  const picked = !spoc ? report.groups : report.groups
-    .map((g) => {
-      const invoices = g.invoices.filter((i) => i.spoc === spoc);
-      const undated = g.undated.invoices.filter((i) => i.spoc === spoc);
-      return {
-        ...g,
-        invoices,
-        invoiced: invoices.reduce((n, i) => n + i.grand_total, 0),
-        collected: invoices.reduce((n, i) => n + i.collected, 0),
-        due: invoices.reduce((n, i) => n + i.balance_due, 0),
-        undated: { count: undated.length, due: undated.reduce((n, i) => n + i.balance_due, 0), invoices: undated },
-      };
-    })
-    .filter((g) => g.invoices.length > 0 || g.undated.count > 0);
-  const used = currencies.filter((c) => picked.some((g) => g.currency === c));
+  const rows = report.rows;
+  const used = currencies.filter((c) => rows.some((r) => r.currency === c));
   const num = 'whitespace-nowrap py-1.5 pr-3 text-right tabular-nums';
+  const dash = <span className="text-slate-300">—</span>;
+  const COLS = DUE_FILTERS.length;
+
+  /** One funnel, drawn inside its heading — the proforma list's own. */
+  const filterFor = (key: string) => {
+    const spec = DUE_FILTERS.find((c) => c.key === key)!;
+    return (
+      <ColumnFilter
+        column={key}
+        kind={spec.kind}
+        label={spec.label}
+        labels={spec.labels}
+        value={columns.get(key)}
+        onChange={(v) => columns.set(key, v)}
+        query={facetQuery}
+        path="/api/reports/due/facet"
+      />
+    );
+  };
+
+  const strip = (
+    <FilteredByStrip
+      columns={columns.filtered}
+      onClear={(key) => columns.set(key, {})}
+      onClearAll={columns.clearAll}
+    />
+  );
+
   if (used.length === 0) {
     return (
-      <Card>
-        <EmptyState message={spoc
-          ? `Nothing of ${spoc}'s is overdue or falls due by ${fmtDate(report.until)}.`
-          : `Nothing overdue or falling due by ${fmtDate(report.until)}.`}
-        />
-      </Card>
+      <div>
+        {strip}
+        <Card>
+          <EmptyState message={columns.filtered.length > 0
+            ? 'Nothing matches those filters.'
+            : `Nothing overdue or falling due by ${fmtDate(report.until)}.`}
+          />
+        </Card>
+      </div>
     );
   }
   const named = used.length > 1;
+
+  const line = (inv: DueInvoice) => (
+    <tr key={inv.id} className={inv.colour ? TINT[inv.colour] : ''}>
+      {/*
+        Whose it is, on the row. Plain rather than brand-coloured: forty
+        names down the first column in the accent, half of them on a tinted
+        row, is the loudest thing on a sheet whose own signal is the tint.
+      */}
+      <td className="whitespace-nowrap py-1.5 pr-3">
+        <Link to={`/customers/${inv.customer_id}`} className="font-medium hover:underline">{inv.customer_name}</Link>
+      </td>
+      {/* Blank recedes rather than reading as a fault — the em-dash rule. */}
+      <td className="whitespace-nowrap py-1.5 pr-3">{inv.spoc || dash}</td>
+      <td className="whitespace-nowrap py-1.5 pr-3">{fmtDate(inv.date)}</td>
+      <td className="whitespace-nowrap py-1.5 pr-3">
+        {/* The dot is the invoice's own state, so it sits beside its number. */}
+        {inv.colour && <span className={`mr-2 inline-block h-2 w-2 rounded-full ${DOT[inv.colour]}`} />}
+        <Link to={`/invoices/${inv.id}`} className="font-medium hover:underline">{inv.number}</Link>
+      </td>
+      {/*
+        The proforma the buyer ordered against. An em-dash where the record
+        names none — which is every invoice raised straight from an order on
+        a book with no proforma behind it, an absence rather than a fault.
+      */}
+      <td className="whitespace-nowrap py-1.5 pr-3">{inv.pi_number || dash}</td>
+      <td className={num}>{fmtMoney(inv.grand_total, inv.currency)}</td>
+      <td className={num}>
+        {fmtMoney(inv.collected, inv.currency)}
+        {/*
+          A credit note closes a balance without anybody paying, so on such a
+          row Bill - Collected is not the Balance beside it. Said here rather
+          than in a column of its own: credit notes left the sidebar on
+          2026-09-20 and a note already on file still credits its invoice, so
+          this is a rare row and an empty column on every other one would be
+          width spent on nothing. The download carries it as a column, a
+          spreadsheet having no room for a grey second line.
+        */}
+        {inv.credited > 0 && (
+          <div
+            className="text-xs font-normal text-slate-400"
+            title="Credited back by a credit note — the balance moved, but nobody paid it"
+          >
+            {fmtMoney(inv.credited, inv.currency)} credited
+          </div>
+        )}
+      </td>
+      <td className={`${num} font-semibold`}>{fmtMoney(inv.balance_due, inv.currency)}</td>
+      {/*
+        When the goods land. The same date the column beside it falls back to
+        on an invoice nobody typed a due date for — one rule, `latestEta`, so
+        the two can never name different days.
+      */}
+      <td className="whitespace-nowrap py-1.5 pr-3">{inv.eta ? fmtDate(inv.eta) : dash}</td>
+      <td className="whitespace-nowrap py-1.5 pr-3">
+        {inv.due_date ? (
+          <>
+            {fmtDate(inv.due_date)}
+            {inv.due_on_arrival && <span className="ml-1 text-xs opacity-70">on arrival</span>}
+          </>
+        ) : (
+          <span className="text-slate-300" title="Set a due date on the invoice, or an ETA on its dispatch">—</span>
+        )}
+      </td>
+      <td className={num}>
+        {inv.days_to_due == null ? dash
+          : inv.days_to_due < 0 ? `${-inv.days_to_due} overdue`
+            : inv.days_to_due === 0 ? 'today'
+              : `in ${inv.days_to_due}`}
+      </td>
+    </tr>
+  );
+
+  const add = (list: DueInvoice[], pick: (i: DueInvoice) => number) => list.reduce((n, i) => n + pick(i), 0);
+
   return (
     <div className="space-y-2">
+      {strip}
       <Card className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
+            {/*
+              The client's own column list, in their own words (2026-12-04):
+              Customer name, CI date, CI Number, PI ref, Bill amount,
+              Collected, Balance, Shipment ETA, Due date.
+
+              SPOC and Days are the two kept beyond their list. SPOC is their
+              own instruction of 2026-11-16; Days is what the red / yellow /
+              green is counting, and reading it off two dates in your head
+              down a column is how a fortnight's slip goes unnoticed.
+            */}
             <tr className={TH_CLASS}>
-              {/*
-                The client's own column list, in their own words (2026-12-04):
-                Customer name, CI date, CI Number, PI ref, Bill amount,
-                Collected, Balance, Shipment ETA, Due date.
-
-                Their customer name is the **group header** rather than a
-                column, which is where this sheet has carried it since it was
-                built from their own screenshot (2026-09-15, *"Customer
-                wise"*) — grouping is what gives each buyer a subtotal, and a
-                column repeating the name down every row would say the same
-                thing without one. The download is flat and does carry it per
-                row. So the first column is the row's identity: the customer
-                on a group line, the CI number on an invoice under it, which
-                is also why the number leads where their list has the date
-                first — the indent has to hang off something.
-
-                SPOC and Days are the two kept beyond their list. SPOC is
-                their own instruction of 2026-11-16; Days is what the red /
-                yellow / green is counting, and reading it off two dates in
-                your head down a column is how a fortnight's slip goes
-                unnoticed.
-              */}
-              <th className="pb-2 pr-3">Customer / CI Number</th>
-              {/* Beside the customer, where the three pivots put theirs. */}
-              <th className="pb-2 pr-3">SPOC</th>
-              <th className="pb-2 pr-3">CI date</th>
-              <th className="pb-2 pr-3">PI ref</th>
-              <th className="pb-2 pr-3 text-right">Bill amount</th>
-              <th className="pb-2 pr-3 text-right">Collected</th>
-              <th className="pb-2 pr-3 text-right">Balance</th>
-              <th className="pb-2 pr-3">Shipment ETA</th>
-              <th className="pb-2 pr-3">Due date</th>
-              <th className="pb-2 pr-3 text-right">Days</th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">Customer name{filterFor('customer')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">SPOC{filterFor('spoc')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">CI date{filterFor('date')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">CI Number{filterFor('number')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">PI ref{filterFor('pi_number')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center justify-end gap-0.5">Bill amount{filterFor('amount')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center justify-end gap-0.5">Collected{filterFor('collected')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center justify-end gap-0.5">Balance{filterFor('balance')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">Shipment ETA{filterFor('eta')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center gap-0.5">Due date{filterFor('due_date')}</span>
+              </th>
+              <th className="whitespace-nowrap pb-2 pr-3">
+                <span className="flex items-center justify-end gap-0.5">Days{filterFor('status')}</span>
+              </th>
             </tr>
           </thead>
           {used.flatMap((currency) => {
-            const groups = picked.filter((g) => g.currency === currency);
-            const sum = (pick: (g: DueGroup) => number) => groups.reduce((n, g) => n + pick(g), 0);
+            const mine = rows.filter((r) => r.currency === currency);
             return [
               named ? (
                 <tbody key={`band|${currency}`}>
-                  <tr><td colSpan={10} className={BAND_CLASS}>{currency || '—'}</td></tr>
+                  <tr><td colSpan={COLS} className={BAND_CLASS}>{currency || '—'}</td></tr>
                 </tbody>
               ) : null,
-              ...groups.map((g) => (
-                <tbody key={`${g.customer_id}|${g.currency}`} className="border-b border-slate-200">
-                  <tr className="bg-slate-50 font-semibold">
-                    <td className="whitespace-nowrap py-2 pr-3">
-                      <Link to={`/customers/${g.customer_id}`} className="text-brand-600 hover:underline">{g.customer_name}</Link>
-                      {/*
-                        What is listed under this customer, dated and undated
-                        alike. A group can be here for its undated invoices
-                        alone, and counting only the dated ones read **0
-                        invoices** over an invoice printed on the next line —
-                        found in the render, and true of the sheet before the
-                        SPOC filter made it easy to land on.
-                      */}
-                      <span className="ml-2 text-xs font-normal text-slate-400">
-                        {g.invoices.length > 0 && `${g.invoices.length} invoice${g.invoices.length === 1 ? '' : 's'}`}
-                        {g.invoices.length > 0 && g.undated.count > 0 && ' · '}
-                        {g.undated.count > 0 && `${g.undated.count} with no due date`}
-                      </span>
-                    </td>
-                    <td />
-                    <td />
-                    <td />
-                    {/*
-                      These three figures are the **dated** invoices' — the
-                      ones that fall in the window, which is what the sheet is
-                      of — so with none of them an em-dash says *nothing is
-                      due in the window* where ₹0 would say *they owe
-                      nothing*, which the undated line below contradicts.
-                    */}
-                    <td className={num}>{g.invoices.length > 0 ? fmtMoneyRound(g.invoiced, currency) : <span className="text-slate-300">—</span>}</td>
-                    <td className={num}>{g.invoices.length > 0 ? fmtMoneyRound(g.collected, currency) : <span className="text-slate-300">—</span>}</td>
-                    <td className={num}>
-                      {g.invoices.length > 0 ? (
-                        <Link
-                          to={listUrl('/payments', { view: 'receivables', customer_id: String(g.customer_id), status: 'pending' })}
-                          className="rounded px-1 hover:bg-brand-50 hover:text-brand-700"
-                          title="Open the Receivables tracker for this customer"
-                        >
-                          {fmtMoneyRound(g.due, currency)}
-                        </Link>
-                      ) : <span className="text-slate-300">—</span>}
-                    </td>
-                    <td colSpan={3} />
-                  </tr>
-                  {g.invoices.map((inv) => (
-                    <tr key={inv.id} className={inv.colour ? TINT[inv.colour] : ''}>
-                      <td className="whitespace-nowrap py-1.5 pl-6 pr-3">
-                        {inv.colour && <span className={`mr-2 inline-block h-2 w-2 rounded-full ${DOT[inv.colour]}`} />}
-                        <Link to={`/invoices/${inv.id}`} className="font-medium hover:underline">{inv.number}</Link>
-                      </td>
-                      {/* Blank recedes rather than reading as a fault — the em-dash rule. */}
-                      <td className="whitespace-nowrap py-1.5 pr-3">{inv.spoc || <span className="text-slate-300">—</span>}</td>
-                      <td className="whitespace-nowrap py-1.5 pr-3">{fmtDate(inv.date)}</td>
-                      {/*
-                        The proforma the buyer ordered against. An em-dash
-                        where the record names none — which is every invoice
-                        raised straight from an order on a book with no
-                        proforma behind it, an absence rather than a fault.
-                      */}
-                      <td className="whitespace-nowrap py-1.5 pr-3">{inv.pi_number || <span className="text-slate-300">—</span>}</td>
-                      <td className={num}>{fmtMoney(inv.grand_total, currency)}</td>
-                      <td className={num}>
-                        {fmtMoney(inv.collected, currency)}
-                        {/*
-                          A credit note closes a balance without anybody
-                          paying, so on such a row Bill - Collected is not the
-                          Balance beside it. Said here rather than in a column
-                          of its own: credit notes left the sidebar on
-                          2026-09-20 and a note already on file still credits
-                          its invoice, so this is a rare row and an empty
-                          column on every other one would be width spent on
-                          nothing. The download carries it as a column, a
-                          spreadsheet having no room for a grey second line.
-                        */}
-                        {inv.credited > 0 && (
-                          <div
-                            className="text-xs font-normal text-slate-400"
-                            title="Credited back by a credit note — the balance moved, but nobody paid it"
+              ...(subtotals
+                ? byCustomer(mine).map((g) => {
+                  const undated = g.rows.filter((i) => !i.due_date).length;
+                  return (
+                    <tbody key={`${currency}|${g.id}`} className="border-b border-slate-200">
+                      {g.rows.map(line)}
+                      <tr className="bg-slate-50 font-semibold">
+                        <td className="whitespace-nowrap py-2 pr-3" colSpan={5}>
+                          {g.name} Total
+                          <span className="ml-2 text-xs font-normal text-slate-400">
+                            {g.rows.length} invoice{g.rows.length === 1 ? '' : 's'}
+                            {undated > 0 && ` · ${undated} with no due date`}
+                          </span>
+                        </td>
+                        <td className={num}>{fmtMoneyRound(add(g.rows, (i) => i.grand_total), currency)}</td>
+                        <td className={num}>{fmtMoneyRound(add(g.rows, (i) => i.collected), currency)}</td>
+                        <td className={num}>
+                          <Link
+                            to={listUrl('/payments', { view: 'receivables', customer_id: String(g.id), status: 'pending' })}
+                            className="rounded px-1 hover:bg-brand-50 hover:text-brand-700"
+                            title="Open the Receivables tracker for this customer"
                           >
-                            {fmtMoney(inv.credited, currency)} credited
-                          </div>
-                        )}
-                      </td>
-                      <td className={`${num} font-semibold`}>{fmtMoney(inv.balance_due, currency)}</td>
-                      {/*
-                        When the goods land. The same date the column beside
-                        it falls back to on an invoice nobody typed a due date
-                        for — one rule, `latestEta`, so the two can never name
-                        different days.
-                      */}
-                      <td className="whitespace-nowrap py-1.5 pr-3">{inv.eta ? fmtDate(inv.eta) : <span className="text-slate-300">—</span>}</td>
-                      <td className="whitespace-nowrap py-1.5 pr-3">
-                        {fmtDate(inv.due_date)}
-                        {inv.due_on_arrival && <span className="ml-1 text-xs opacity-70">on arrival</span>}
-                      </td>
-                      <td className={num}>
-                        {inv.days_to_due == null ? '—'
-                          : inv.days_to_due < 0 ? `${-inv.days_to_due} overdue`
-                            : inv.days_to_due === 0 ? 'today'
-                              : `in ${inv.days_to_due}`}
-                      </td>
-                    </tr>
-                  ))}
-                  {g.undated.count > 0 && (
-                    <tr className="text-slate-500">
-                      <td className="py-1.5 pl-6 pr-3" colSpan={6}>
-                        No due date recorded:{' '}
-                        {g.undated.invoices.map((inv, i) => (
-                          <span key={inv.id}>{i > 0 && ', '}<Link to={`/invoices/${inv.id}`} className="hover:underline">{inv.number}</Link></span>
-                        ))}
-                      </td>
-                      <td className={num}>{fmtMoney(g.undated.due, currency)}</td>
-                      <td colSpan={3} className="py-1.5 pr-3 text-xs">set a due date on the invoice, or an ETA on its dispatch</td>
-                    </tr>
-                  )}
-                </tbody>
-              )),
+                            {fmtMoneyRound(add(g.rows, (i) => i.balance_due), currency)}
+                          </Link>
+                        </td>
+                        <td colSpan={3} />
+                      </tr>
+                    </tbody>
+                  );
+                })
+                : [<tbody key={`rows|${currency}`}>{mine.map(line)}</tbody>]),
               <tbody key={`total|${currency}`}>
                 <tr className="border-t-2 border-slate-300 font-semibold">
-                  <td className="py-2 pr-3" colSpan={4}>Grand Total{named ? ` — ${currency || '—'}` : ''}</td>
-                  <td className={num}>{fmtMoneyRound(sum((g) => g.invoiced), currency)}</td>
-                  <td className={num}>{fmtMoneyRound(sum((g) => g.collected), currency)}</td>
-                  <td className={num}>{fmtMoneyRound(sum((g) => g.due), currency)}</td>
+                  <td className="py-2 pr-3" colSpan={5}>Grand Total{named ? ` — ${currency || '—'}` : ''}</td>
+                  <td className={num}>{fmtMoneyRound(add(mine, (i) => i.grand_total), currency)}</td>
+                  <td className={num}>{fmtMoneyRound(add(mine, (i) => i.collected), currency)}</td>
+                  <td className={num}>{fmtMoneyRound(add(mine, (i) => i.balance_due), currency)}</td>
                   <td colSpan={3} />
                 </tr>
               </tbody>,
@@ -854,6 +958,10 @@ function DueTable({ report, currencies, spoc, listUrl }: {
         <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.yellow}`} />Yellow — due within 7 days</span>
         <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.green}`} />Green — due in 8 to 14 days</span>
         <span>Window to {fmtDate(report.until)}. Due date is the one typed on the invoice, else the shipment's ETA.</span>
+        {/* Why some rows carry no colour at all — stated rather than left to be worked out. */}
+        {report.undated_count > 0 && (
+          <span>{report.undated_count} with no due date — untinted, and asked for on the Days filter.</span>
+        )}
         <span>Collected is what has been banked — the proforma's advance included.</span>
       </p>
     </div>

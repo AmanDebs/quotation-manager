@@ -4,6 +4,7 @@ import { round2 } from './totals.js';
 import { monthsBetween, addDaysIso } from './months.js';
 import { STATUS_SQL, statusSqlFor } from './proformaStatus.js';
 import { trackerRows, latestEta, type InvoiceHead, type TrackerRow } from './invoiceTracker.js';
+import type { ColumnFilterSet, Facet, FilterKind } from './columnFilters.js';
 
 /**
  * The Reports page: four of the desk's own pivot sheets, derived on read
@@ -221,7 +222,21 @@ export function dispatchReport(f: ReportFilter, from: string, to: string): Pivot
 export type DueColour = 'red' | 'yellow' | 'green';
 
 export interface DueInvoice {
-  id: number; number: string; date: string; grand_total: number; balance_due: number;
+  id: number; number: string; date: string;
+  /**
+   * Whose invoice it is — **on the row rather than over a block of them**
+   * (2026-12-04, the client with the sheet beside their own spreadsheet:
+   * *"I need customer wise in line"*).
+   *
+   * It was a group header from the day this sheet was built, which is where
+   * their first screenshot put it (2026-09-15, *"Customer wise"*). Flat, the
+   * sheet is their own column list in their own order and every column can
+   * carry a filter — which a header spanning the table cannot. What the
+   * grouping bought is kept as a tick rather than lost: *Subtotal per
+   * customer* draws the per-buyer lines back.
+   */
+  customer_id: number; customer_name: string; currency: string;
+  grand_total: number; balance_due: number;
   /**
    * The invoice's **Prepared By** — the sheet's SPOC column, and the same
    * column the three pivots beside this one read (2026-11-16, the client:
@@ -276,18 +291,16 @@ export interface DueInvoice {
   colour: DueColour | null;
 }
 
-export interface DueGroup {
-  customer_id: number; customer_name: string; currency: string;
-  /** Over the dated invoices in the window only. */
-  invoiced: number; collected: number; due: number;
-  invoices: DueInvoice[];
-  /** Owing money, with neither a typed due date nor a shipment ETA — listed, never dropped. */
-  undated: { count: number; due: number; invoices: DueInvoice[] };
-}
-
 export interface DueReport {
   today: string; window_days: number; until: string;
-  groups: DueGroup[];
+  /**
+   * One row per invoice, customer-wise — sorted by customer, then by the date
+   * it falls due, so a buyer's rows are still adjacent and still read in the
+   * order they want chasing. An invoice with no due date sorts last within
+   * its customer: silence is not a date.
+   */
+  rows: DueInvoice[];
+  /** How many of those rows have no due date at all — over the filtered set, like the rows. */
   undated_count: number;
 }
 
@@ -314,12 +327,110 @@ export function dueColour(days: number): DueColour | null {
 }
 
 /**
+ * The sheet's header filters — every column, the way the proforma list does it
+ * (2026-12-04, the client: *"similar option to filter like in PI"*).
+ *
+ * **Described as a reader off the row rather than as SQL**, which is the one
+ * real difference from `PROFORMA_FILTERABLE` and every other list's spec. Half
+ * of what this sheet prints is not a column of anything: `balance_due`,
+ * `collected`, `credited` and `due_date` come out of `invoiceReceivable` and
+ * `trackerRows`, which walk the payments and the advances in TypeScript. A
+ * WHERE clause over them would mean a second opinion about money written in
+ * SQL beside the one the invoice page reads — the thing this file's own
+ * opening paragraph refuses. So the rows are computed first and narrowed
+ * after, and `columnWhere` is the one piece of `columnFilters.ts` this does
+ * not share; the reader, the vocabulary and the facet's rules are shared, those
+ * being the parts that are subtle rather than particular.
+ *
+ * `status` is the colour the row is tinted — and it is the one way to ask for
+ * the invoices with **no due date at all**, a blank date falling in no range by
+ * the rule `columnWhere` records. It is filtered on the Days heading, which is
+ * the column that prints it in words (*26 overdue*, *in 4*, *today*).
+ */
+interface DueColumn {
+  kind: FilterKind;
+  /** What this column holds on one row — the value the cell prints, never a near one. */
+  of: (r: DueInvoice) => string | number | null;
+}
+
+export const DUE_FILTERABLE = {
+  customer: { kind: 'values', of: (r: DueInvoice) => r.customer_name },
+  spoc: { kind: 'values', of: (r: DueInvoice) => r.spoc },
+  date: { kind: 'dates', of: (r: DueInvoice) => r.date },
+  number: { kind: 'values', of: (r: DueInvoice) => r.number },
+  pi_number: { kind: 'values', of: (r: DueInvoice) => r.pi_number },
+  amount: { kind: 'numbers', of: (r: DueInvoice) => r.grand_total },
+  collected: { kind: 'numbers', of: (r: DueInvoice) => r.collected },
+  // The figure the cell prints, which is the whole of what a filter on it can
+  // honestly mean — the rule the proforma list's own Balance column states.
+  balance: { kind: 'numbers', of: (r: DueInvoice) => r.balance_due },
+  eta: { kind: 'dates', of: (r: DueInvoice) => r.eta },
+  due_date: { kind: 'dates', of: (r: DueInvoice) => r.due_date },
+  status: { kind: 'values', of: (r: DueInvoice) => r.colour ?? 'none' },
+} as const satisfies Record<string, DueColumn>;
+
+export type DueColumnKey = keyof typeof DUE_FILTERABLE;
+
+/**
+ * Does this row survive the filters? `except` leaves one column's own out,
+ * which is what a tick list has to be built against — Excel's rule, so that
+ * unticking something can put it back.
+ *
+ * Every refusal here is `columnWhere`'s, read off a value instead of a column:
+ * a blank cell is a tickable value, **a blank date falls in no range at all**
+ * (the guard that function records finding the hard way), and a value that is
+ * not a number fails every comparison the way SQL's NULL does.
+ */
+function dueMatches(
+  r: DueInvoice,
+  c: ColumnFilterSet<DueColumnKey> | undefined,
+  except?: DueColumnKey,
+): boolean {
+  if (!c) return true;
+  for (const col of Object.keys(DUE_FILTERABLE) as DueColumnKey[]) {
+    if (col === except) continue;
+    const spec: DueColumn = DUE_FILTERABLE[col];
+    const raw = spec.of(r);
+
+    if (spec.kind === 'values') {
+      const picked = c.values?.[col];
+      if (picked?.length && !picked.includes(String(raw ?? ''))) return false;
+      continue;
+    }
+
+    if (spec.kind === 'dates') {
+      const from = c.from?.[col];
+      const to = c.to?.[col];
+      if (!from && !to) continue;
+      const v = String(raw ?? '');
+      if (v === '') return false;
+      if (from && v < from) return false;
+      if (to && v > to) return false;
+      continue;
+    }
+
+    const min = c.min?.[col];
+    const max = c.max?.[col];
+    const n = Number(raw);
+    if (min !== undefined && !(n >= min)) return false;
+    if (max !== undefined && !(n <= max)) return false;
+  }
+  return true;
+}
+
+/**
  * Customer-wise, every invoice still owing money whose due date is within
  * the window or already past. The balance and the due date are
  * `trackerRows`' — typed `due_date`, else the shipment's ETA — so this and
  * the Receivables tracker cannot disagree about a row.
  */
-export function dueReport(f: ReportFilter, today: string, windowDays = 14): DueReport {
+export function dueReport(
+  f: ReportFilter,
+  today: string,
+  windowDays = 14,
+  cols?: ColumnFilterSet<DueColumnKey>,
+  except?: DueColumnKey,
+): DueReport {
   const q = scoped(f, 'i', [], []);
   const heads = db.prepare(
     `SELECT i.id, i.number, i.date, i.customer_id, COALESCE(c.name, '') AS customer_name,
@@ -350,16 +461,7 @@ export function dueReport(f: ReportFilter, today: string, windowDays = 14): DueR
   const spocOf = new Map(heads.map((h) => [h.id, String(h.spoc ?? '').trim()]));
   const piOf = new Map(heads.map((h) => [h.id, String(h.pi_number ?? '').trim()]));
   const until = addDaysIso(today, windowDays);
-  const groups = new Map<string, DueGroup>();
-  const groupFor = (r: TrackerRow) => {
-    const key = `${r.customer_id}|${r.currency}`;
-    let g = groups.get(key);
-    if (!g) {
-      g = { customer_id: r.customer_id, customer_name: r.customer_name, currency: r.currency, invoiced: 0, collected: 0, due: 0, invoices: [], undated: { count: 0, due: 0, invoices: [] } };
-      groups.set(key, g);
-    }
-    return g;
-  };
+  const all: DueInvoice[] = [];
   /*
    * Asked **with** its shipments, where this read them and threw them away:
    * the ETA is a column of this sheet now, and `shipmentsByInvoice` runs
@@ -368,33 +470,70 @@ export function dueReport(f: ReportFilter, today: string, windowDays = 14): DueR
    */
   for (const r of trackerRows(heads, true)) {
     if (r.balance_due <= 0) continue;
-    const base = {
-      id: r.id, number: r.number, date: r.date, grand_total: r.grand_total,
+    /*
+     * An invoice with no due date and no ETA is **listed, never dropped** —
+     * it owes money and nobody has said when, which is a thing to act on
+     * rather than a thing to hide. Flat, it is an ordinary row carrying
+     * em-dashes where the dates would be, and the Days filter offers *No due
+     * date* as the way to ask for exactly these.
+     */
+    if (r.due_date && r.due_date > until) continue;
+    const days = r.due_date ? daysBetween(today, r.due_date) : null;
+    all.push({
+      id: r.id, number: r.number, date: r.date,
+      customer_id: r.customer_id, customer_name: r.customer_name, currency: r.currency,
+      grand_total: r.grand_total,
       collected: r.amount_received, credited: r.credited, balance_due: r.balance_due,
       spoc: spocOf.get(r.id) ?? '', pi_number: piOf.get(r.id) ?? '',
       eta: latestEta(r.shipments ?? []),
       due_date: r.due_date, due_on_arrival: r.due_on_arrival,
-    };
-    if (!r.due_date) {
-      const g = groupFor(r);
-      g.undated.count += 1;
-      g.undated.due = round2(g.undated.due + r.balance_due);
-      g.undated.invoices.push({ ...base, days_to_due: null, colour: null });
-      continue;
-    }
-    if (r.due_date > until) continue;
-    const days = daysBetween(today, r.due_date);
-    const g = groupFor(r);
-    g.invoiced = round2(g.invoiced + r.grand_total);
-    g.collected = round2(g.collected + r.amount_received);
-    g.due = round2(g.due + r.balance_due);
-    g.invoices.push({ ...base, days_to_due: days, colour: days == null ? null : dueColour(days) });
+      days_to_due: days,
+      colour: days == null ? null : dueColour(days),
+    });
   }
-  const list = [...groups.values()]
-    .filter((g) => g.invoices.length > 0 || g.undated.count > 0)
-    .sort((a, b) => a.customer_name.localeCompare(b.customer_name) || a.currency.localeCompare(b.currency));
-  for (const g of list) g.invoices.sort((a, b) => a.due_date.localeCompare(b.due_date) || a.number.localeCompare(b.number));
-  return { today, window_days: windowDays, until, groups: list, undated_count: list.reduce((n, g) => n + g.undated.count, 0) };
+  const rows = all.filter((r) => dueMatches(r, cols, except));
+  rows.sort((a, b) =>
+    a.customer_name.localeCompare(b.customer_name)
+    || a.currency.localeCompare(b.currency)
+    // Undated last within a customer: `due_date` is blank on those, and a
+    // blank sorts before every date rather than after it.
+    || (a.due_date || '9999-99-99').localeCompare(b.due_date || '9999-99-99')
+    || a.number.localeCompare(b.number));
+  return { today, window_days: windowDays, until, rows, undated_count: rows.filter((r) => !r.due_date).length };
+}
+
+/**
+ * What one column's tick list should offer, over every *other* filter.
+ *
+ * Built by walking the rows rather than by grouping in SQL, for the reason
+ * `DUE_FILTERABLE` gives — and that is honest here in a way it would not be on
+ * a paged list: this sheet is **not paged**, so the rows it answers with are
+ * the whole of it and a list measured over them is complete by construction.
+ * `MasterList`'s own search makes the same call for the same reason.
+ *
+ * The search narrows as a plain substring, which is what `facetOver`'s escaped
+ * `LIKE` amounts to from outside — typing a `%` finds a `%`.
+ */
+export function dueFacet(
+  f: ReportFilter,
+  today: string,
+  column: DueColumnKey,
+  cols: ColumnFilterSet<DueColumnKey> | undefined,
+  opts: { search?: string; limit?: number } = {},
+): Facet {
+  const counts = new Map<string, number>();
+  for (const r of dueReport(f, today, 14, cols, column).rows) {
+    const v = String(DUE_FILTERABLE[column].of(r) ?? '');
+    counts.set(v, (counts.get(v) ?? 0) + 1);
+  }
+  const search = String(opts.search ?? '').trim().toLowerCase();
+  const values = [...counts]
+    .map(([value, count]) => ({ value, count }))
+    .filter((v) => !search || v.value.toLowerCase().includes(search));
+  // Commonest first, so a capped list is the useful end of it; then by name,
+  // which is a total ordering and so a stable one.
+  values.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  return { values: values.slice(0, opts.limit ?? 300), total: values.length };
 }
 
 /* ------------------------------------------------------------------ *

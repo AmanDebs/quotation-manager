@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import { db } from '../src/db/connection.js';
 import {
   plannedReport, unscheduledReport, dispatchReport, dueReport, monthsBetween,
-  dueColour, daysBetween, addDaysIso, bookReport,
+  dueColour, daysBetween, addDaysIso, bookReport, dueFacet, DUE_FILTERABLE,
   type ReportFilter, type BookDoc,
 } from '../src/services/reports.js';
+import { readColumnFilters } from '../src/services/columnFilters.js';
 import { fiscalYearRange } from '../src/services/numbering.js';
 import { scopeClause } from '../src/middleware/scope.js';
 import type { AuthedRequest } from '../src/middleware/auth.js';
@@ -167,6 +168,16 @@ describe('due', () => {
 
   const setDue = (id: number, due: string) => db.prepare('UPDATE commercial_invoices SET due_date = ? WHERE id = ?').run(due, id);
 
+  /**
+   * One buyer's rows. Flat since 2026-12-04 (*"I need customer wise in line"*),
+   * so the sheet is read by filtering the rows rather than by finding a group
+   * — and these carry the undated invoices too, which sort last.
+   */
+  const rowsFor = (c: number, today = '2026-09-15', cols?: Parameters<typeof dueReport>[3]) =>
+    dueReport(ALL, today, 14, cols).rows.filter((r) => r.customer_id === c);
+  const sum = (rows: { grand_total: number; collected: number; balance_due: number }[], pick: 'grand_total' | 'collected' | 'balance_due') =>
+    round2(rows.reduce((n, r) => n + r[pick], 0));
+
   test('inside the window or overdue is listed and coloured; beyond it, or settled, is not', () => {
     const c = makeCustomer('Due Co');
     const today = '2026-09-15';
@@ -179,16 +190,19 @@ describe('due', () => {
     const part = makeInvoice({ customerId: c, currency: 'USD', total: 600 }); setDue(part, '2026-09-16');
     makePayment({ customerId: c, amount: 150, currency: 'USD', invoiceId: part });
     const r = dueReport(ALL, today);
-    const g = r.groups.find((x) => x.customer_id === c)!;
+    const rows = r.rows.filter((x) => x.customer_id === c);
     assert.equal(r.until, '2026-09-29');
-    assert.deepEqual(g.invoices.map((i) => [i.id, i.days_to_due, i.colour, i.balance_due]),
+    assert.deepEqual(rows.map((i) => [i.id, i.days_to_due, i.colour, i.balance_due]),
       [[overdue, -5, 'red', 100], [part, 1, 'yellow', 450], [soon, 7, 'yellow', 200], [later, 14, 'green', 300]]);
-    assert.equal(g.invoiced, 1200);
-    assert.equal(g.due, 1050);
-    assert.equal(g.undated.count, 0);
+    // The sheet's own totals are now its rows added up, there being no group
+    // line between the two to disagree with either.
+    assert.equal(sum(rows, 'grand_total'), 1200);
+    assert.equal(sum(rows, 'balance_due'), 1050);
+    assert.ok(rows.every((i) => i.due_date));
+    assert.ok(!rows.some((i) => i.id === beyond || i.id === paid));
   });
 
-  test('no due date and no ETA is listed apart, not dropped; an ETA stands in as the date', () => {
+  test('no due date and no ETA is a row of its own, not dropped; an ETA stands in as the date', () => {
     const c = makeCustomer('Undated Co');
     const bare = makeInvoice({ customerId: c, currency: 'INR', total: 700 });
     const shipped = makeInvoice({ customerId: c, currency: 'INR', total: 800 });
@@ -196,55 +210,53 @@ describe('due', () => {
     db.prepare('UPDATE commercial_invoices SET order_id = ? WHERE id = ?').run(o, shipped);
     db.prepare(`INSERT INTO despatches (order_id, date, invoice_id, eta) VALUES (?, '2026-09-06', ?, '2026-09-20')`).run(o, shipped);
     const r = dueReport(ALL, '2026-09-15');
-    const g = r.groups.find((x) => x.customer_id === c)!;
-    assert.deepEqual(g.undated.invoices.map((i) => [i.id, i.days_to_due, i.colour]), [[bare, null, null]]);
-    assert.equal(g.undated.due, 700);
-    assert.deepEqual(g.invoices.map((i) => [i.id, i.due_date, i.due_on_arrival, i.colour]), [[shipped, '2026-09-20', true, 'yellow']]);
-    assert.equal(g.invoiced, 800);
+    const rows = r.rows.filter((x) => x.customer_id === c);
+    // The dated one first, the undated last — silence is not a date.
+    assert.deepEqual(rows.map((i) => [i.id, i.due_date, i.due_on_arrival, i.colour]),
+      [[shipped, '2026-09-20', true, 'yellow'], [bare, '', false, null]]);
+    assert.equal(rows.find((i) => i.id === bare)!.balance_due, 700);
     assert.ok(r.undated_count >= 1);
   });
 
-  test('groups are per customer and per currency', () => {
+  test('a row carries its own customer and currency, one buyer being able to have two books', () => {
     const c = makeCustomer('Two Books');
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-10');
     const b = makeInvoice({ customerId: c, currency: 'INR', total: 20 }); setDue(b, '2026-09-10');
-    const groups = dueReport(ALL, '2026-09-15').groups.filter((g) => g.customer_id === c);
-    assert.deepEqual(groups.map((g) => [g.currency, g.due]), [['INR', 20], ['USD', 10]]);
+    const rows = rowsFor(c);
+    assert.deepEqual(rows.map((r) => [r.currency, r.balance_due]), [['INR', 20], ['USD', 10]]);
+    assert.ok(rows.every((r) => r.customer_name === 'Two Books'));
   });
 
   /**
    * Who to chase (2026-11-16, the client: *"Add spoc column in this sheet"*).
    *
    * It is the invoice's own **Prepared By**, the column the three pivots
-   * beside this one read — and it rides the invoice rather than the customer
-   * group, which is the case worth pinning: one buyer's two invoices can be
-   * two people's to chase, and a SPOC on the group would have to pick one.
+   * beside this one read — and it rides the invoice rather than the customer,
+   * which is the case worth pinning: one buyer's two invoices can be two
+   * people's to chase, and a SPOC over a block of them would have to pick one.
    */
   test('each invoice names who prepared it, and one customer can be two people’s', () => {
     const c = makeCustomer('Two Desks');
     const setSpoc = (id: number, who: string) => db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run(who, id);
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16'); setSpoc(a, 'Meisha');
     const b = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(b, '2026-09-17'); setSpoc(b, 'Tannistha');
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
     // In due-date order, as the sheet lists them.
-    assert.deepEqual(g.invoices.map((i) => [i.id, i.spoc]), [[a, 'Meisha'], [b, 'Tannistha']]);
+    assert.deepEqual(rowsFor(c).map((i) => [i.id, i.spoc]), [[a, 'Meisha'], [b, 'Tannistha']]);
   });
 
   /** An invoice nobody put their name on reads blank, never null — the cell draws a dash. */
   test('and an unnamed one is blank rather than null', () => {
     const c = makeCustomer('No Desk');
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16');
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.invoices[0].spoc, '');
+    assert.equal(rowsFor(c)[0].spoc, '');
   });
 
-  /** The undated invoices are listed apart and carry it too, being invoices. */
+  /** The undated ones carry it too, being invoices. */
   test('the undated invoices carry it as well', () => {
     const c = makeCustomer('Undated Desk');
     const a = makeInvoice({ customerId: c, currency: 'INR', total: 700 });
     db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run('Rumela', a);
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.deepEqual(g.undated.invoices.map((i) => i.spoc), ['Rumela']);
+    assert.deepEqual(rowsFor(c).filter((i) => !i.due_date).map((i) => i.spoc), ['Rumela']);
   });
 
   /*
@@ -263,8 +275,7 @@ describe('due', () => {
     const proforma = pi(c, { total: 500 });
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 500, piId: proforma }); setDue(a, '2026-09-16');
     const number = (db.prepare('SELECT number FROM proforma_invoices WHERE id = ?').get(proforma) as { number: string }).number;
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.invoices[0].pi_number, number);
+    assert.equal(rowsFor(c)[0].pi_number, number);
   });
 
   /**
@@ -280,8 +291,7 @@ describe('due', () => {
     const proforma = pi(c, { orderId: o, total: 500 });
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 500 }); setOrder(a, o); setDue(a, '2026-09-16');
     const number = (db.prepare('SELECT number FROM proforma_invoices WHERE id = ?').get(proforma) as { number: string }).number;
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.invoices[0].pi_number, number);
+    assert.equal(rowsFor(c)[0].pi_number, number);
   });
 
   /**
@@ -294,8 +304,7 @@ describe('due', () => {
     const c = makeCustomer('No PI');
     pi(c, { total: 500 });   // on file, booked into nothing
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 500 }); setDue(a, '2026-09-16');
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.invoices[0].pi_number, '');
+    assert.equal(rowsFor(c)[0].pi_number, '');
   });
 
   /**
@@ -311,8 +320,7 @@ describe('due', () => {
     makePayment({ customerId: c, amount: 300, currency: 'USD', piId: proforma });
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000, piId: proforma }); setDue(a, '2026-09-16');
     makePayment({ customerId: c, amount: 100, currency: 'USD', invoiceId: a });
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    const row = g.invoices[0];
+    const row = rowsFor(c)[0];
     assert.equal(row.collected, 400);
     assert.equal(row.balance_due, 600);
     // The row adds up, which is what somebody reading the three money columns does.
@@ -334,8 +342,7 @@ describe('due', () => {
       `INSERT INTO credit_notes (number, date, invoice_id, customer_id, company_id, currency, grand_total, approval_status)
        VALUES ('CN/R-1', '2026-09-12', ?, ?, 1, 'USD', 200, 'approved')`
     ).run(a, c);
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    const row = g.invoices[0];
+    const row = rowsFor(c)[0];
     assert.equal(row.collected, 100);
     assert.equal(row.credited, 200);
     assert.equal(row.balance_due, 700);
@@ -357,8 +364,7 @@ describe('due', () => {
     for (const eta of ['2026-09-25', '2026-09-18']) {
       db.prepare(`INSERT INTO despatches (order_id, date, invoice_id, eta) VALUES (?, '2026-09-06', ?, ?)`).run(o, a, eta);
     }
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    const row = g.invoices[0];
+    const row = rowsFor(c)[0];
     assert.equal(row.eta, '2026-09-25');
     // The typed date still wins the Due date column, and says it did.
     assert.equal(row.due_date, '2026-09-20');
@@ -369,16 +375,15 @@ describe('due', () => {
   test('and is blank where no trip states one', () => {
     const c = makeCustomer('No ETA');
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16');
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.invoices[0].eta, '');
+    assert.equal(rowsFor(c)[0].eta, '');
   });
 
   /**
-   * The customer's own line, like the two beside it, is over the **dated**
-   * invoices in the window — the ones the sheet is of — so it is exactly the
-   * sum of the rows printed under it.
+   * The window is still what the sheet is of — so an invoice falling due
+   * beyond it is in none of the figures, which with the rows flat means it is
+   * simply not a row.
    */
-  test('the group’s Collected is its dated invoices’ added up', () => {
+  test('the sheet’s totals are its own rows, and the window decides which rows those are', () => {
     const c = makeCustomer('Group Collected');
     const a = makeInvoice({ customerId: c, currency: 'USD', total: 1000 }); setDue(a, '2026-09-16');
     makePayment({ customerId: c, amount: 100, currency: 'USD', invoiceId: a });
@@ -387,11 +392,135 @@ describe('due', () => {
     // Beyond the window, so it is in none of the three figures.
     const far = makeInvoice({ customerId: c, currency: 'USD', total: 4000 }); setDue(far, '2026-10-30');
     makePayment({ customerId: c, amount: 900, currency: 'USD', invoiceId: far });
-    const [g] = dueReport(ALL, '2026-09-15').groups.filter((x) => x.customer_id === c);
-    assert.equal(g.collected, 350);
-    assert.equal(g.collected, g.invoices.reduce((n, i) => n + i.collected, 0));
-    assert.equal(g.invoiced, 3000);
-    assert.equal(g.due, 2650);
+    const rows = rowsFor(c);
+    assert.deepEqual(rows.map((r) => r.id), [a, b]);
+    assert.equal(sum(rows, 'collected'), 350);
+    assert.equal(sum(rows, 'grand_total'), 3000);
+    assert.equal(sum(rows, 'balance_due'), 2650);
+  });
+
+  /* ---------------------------------------------------------------- *
+   * The header filters (2026-12-04: *"similar option to filter like in PI"*)
+   * ---------------------------------------------------------------- */
+
+  /**
+   * Written as what the **route** reads off the query string rather than as a
+   * hand-built object, so these cases cover the spelling a link carries as
+   * well as the rule it drives — the two being what somebody bookmarking a
+   * filtered sheet depends on.
+   */
+  const filters = (q: Record<string, string>) => readColumnFilters(q, DUE_FILTERABLE);
+
+  test('a tick list narrows the sheet, and a blank is a value of its own', () => {
+    const c = makeCustomer('Filter Ticks');
+    const setSpoc = (id: number, who: string) => db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run(who, id);
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16'); setSpoc(a, 'Meisha');
+    const b = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(b, '2026-09-17'); setSpoc(b, 'Sanjib');
+    const bare = makeInvoice({ customerId: c, currency: 'USD', total: 30 }); setDue(bare, '2026-09-18');
+    assert.deepEqual(rowsFor(c, '2026-09-15', filters({ 'f.spoc': 'Meisha' })).map((r) => r.id), [a]);
+    assert.deepEqual(rowsFor(c, '2026-09-15', filters({ 'f.spoc': 'Meisha\nSanjib' })).map((r) => r.id), [a, b]);
+    // Present and empty is the blank one, which on this book is a common answer.
+    assert.deepEqual(rowsFor(c, '2026-09-15', filters({ 'f.spoc': '' })).map((r) => r.id), [bare]);
+    // Absent is no filter at all — the distinction `readColumnFilters` keeps.
+    assert.deepEqual(rowsFor(c, '2026-09-15', filters({})).map((r) => r.id), [a, b, bare]);
+  });
+
+  test('a date range takes either end inclusively, and a blank date falls in no range', () => {
+    const c = makeCustomer('Filter Dates');
+    const early = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(early, '2026-09-16');
+    const late = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(late, '2026-09-20');
+    const undated = makeInvoice({ customerId: c, currency: 'USD', total: 30 });
+    const ids = (q: Record<string, string>) => rowsFor(c, '2026-09-15', filters(q)).map((r) => r.id);
+    assert.deepEqual(ids({ 'f.due_date_from': '2026-09-20' }), [late]);
+    assert.deepEqual(ids({ 'f.due_date_to': '2026-09-16' }), [early]);
+    assert.deepEqual(ids({ 'f.due_date_from': '2026-09-16', 'f.due_date_to': '2026-09-20' }), [early, late]);
+    /*
+     * The guard `columnWhere` records finding the hard way, read off a value
+     * instead of a column: an upper bound alone must not sweep in every row
+     * with no date at all, which on this sheet is every undated invoice.
+     */
+    assert.ok(!ids({ 'f.due_date_to': '2026-12-31' }).includes(undated));
+  });
+
+  test('a number range is over the figure the cell prints', () => {
+    const c = makeCustomer('Filter Numbers');
+    const small = makeInvoice({ customerId: c, currency: 'USD', total: 100 }); setDue(small, '2026-09-16');
+    const big = makeInvoice({ customerId: c, currency: 'USD', total: 900 }); setDue(big, '2026-09-17');
+    // Paid down to 100, so Balance and Bill amount disagree about this row —
+    // which is what says the filter reads the column it is written on.
+    makePayment({ customerId: c, amount: 800, currency: 'USD', invoiceId: big });
+    const ids = (q: Record<string, string>) => rowsFor(c, '2026-09-15', filters(q)).map((r) => r.id);
+    assert.deepEqual(ids({ 'f.amount_min': '500' }), [big]);
+    assert.deepEqual(ids({ 'f.balance_max': '150' }), [small, big]);
+    assert.deepEqual(ids({ 'f.collected_min': '1' }), [big]);
+  });
+
+  /**
+   * The one way to ask for the invoices with **no due date at all** — a blank
+   * date falling in no range, by the case above. It is filtered on the Days
+   * heading, which is the column that prints it in words.
+   */
+  test('status is the colour, and is how the undated invoices are asked for', () => {
+    const c = makeCustomer('Filter Status');
+    const red = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(red, '2026-09-10');
+    const yellow = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(yellow, '2026-09-18');
+    const green = makeInvoice({ customerId: c, currency: 'USD', total: 30 }); setDue(green, '2026-09-26');
+    const none = makeInvoice({ customerId: c, currency: 'USD', total: 40 });
+    const ids = (q: Record<string, string>) => rowsFor(c, '2026-09-15', filters(q)).map((r) => r.id);
+    assert.deepEqual(ids({ 'f.status': 'red' }), [red]);
+    assert.deepEqual(ids({ 'f.status': 'red\nyellow' }), [red, yellow]);
+    assert.deepEqual(ids({ 'f.status': 'green' }), [green]);
+    assert.deepEqual(ids({ 'f.status': 'none' }), [none]);
+  });
+
+  test('two filters are an and, and a column the build does not know narrows nothing', () => {
+    const c = makeCustomer('Filter And');
+    const setSpoc = (id: number, who: string) => db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run(who, id);
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-10'); setSpoc(a, 'Meisha');
+    const b = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(b, '2026-09-18'); setSpoc(b, 'Meisha');
+    const ids = (q: Record<string, string>) => rowsFor(c, '2026-09-15', filters(q)).map((r) => r.id);
+    assert.deepEqual(ids({ 'f.spoc': 'Meisha', 'f.status': 'red' }), [a]);
+    assert.deepEqual(ids({ 'f.spoc': 'Meisha', 'f.status': 'yellow' }), [b]);
+    // A link from an older client must not 400 and must not narrow.
+    assert.deepEqual(ids({ 'f.nonsense': 'whatever' }), [a, b]);
+  });
+
+  /**
+   * The tick list **ignores its own column and obeys every other** — Excel's
+   * rule, and the one that makes a choice undoable: a list narrowed by itself
+   * would offer only what was already ticked.
+   */
+  test('a facet ignores its own column, obeys the others, and counts the blank', () => {
+    const c = makeCustomer('Facet Co');
+    const setSpoc = (id: number, who: string) => db.prepare('UPDATE commercial_invoices SET prepared_by = ? WHERE id = ?').run(who, id);
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-10'); setSpoc(a, 'Meisha');
+    const b = makeInvoice({ customerId: c, currency: 'USD', total: 20 }); setDue(b, '2026-09-18'); setSpoc(b, 'Meisha');
+    const bare = makeInvoice({ customerId: c, currency: 'USD', total: 30 }); setDue(bare, '2026-09-19');
+    assert.ok(a && b && bare);
+    const mine = { 'f.customer': 'Facet Co' };
+    const spocs = (q: Record<string, string>) =>
+      dueFacet(ALL, '2026-09-15', 'spoc', filters({ ...mine, ...q })).values.map((v) => [v.value, v.count]);
+    // Its own filter is left out, so unticking Meisha can put the blank back —
+    // and a blank cell is a value of the list rather than a missing one.
+    assert.deepEqual(spocs({ 'f.spoc': 'Meisha' }), [['Meisha', 2], ['', 1]]);
+    // Another column's is obeyed: only the overdue invoice is Meisha's here.
+    assert.deepEqual(spocs({ 'f.status': 'red' }), [['Meisha', 1]]);
+    // And the status list is this customer's four colours, counted.
+    assert.deepEqual(
+      dueFacet(ALL, '2026-09-15', 'status', filters(mine)).values.map((v) => [v.value, v.count]),
+      [['yellow', 2], ['red', 1]],
+    );
+  });
+
+  test('the facet searches as a substring and says how many values there were', () => {
+    const c = makeCustomer('Facet Search Co');
+    const a = makeInvoice({ customerId: c, currency: 'USD', total: 10 }); setDue(a, '2026-09-16');
+    const found = dueFacet(ALL, '2026-09-15', 'customer', undefined, { search: 'facet search' });
+    assert.deepEqual(found.values.map((v) => v.value), ['Facet Search Co']);
+    assert.equal(found.total, 1);
+    const capped = dueFacet(ALL, '2026-09-15', 'customer', undefined, { limit: 1 });
+    assert.equal(capped.values.length, 1);
+    assert.ok(capped.total > 1, 'the panel says there were more than it drew');
   });
 });
 
@@ -647,8 +776,8 @@ describe('export and domestic', () => {
     setDue(ex, '2026-09-16'); setExport(ex, 1);
     const dom = makeInvoice({ customerId: c, currency: 'USD', total: 7 });
     setDue(dom, '2026-09-16');
-    const due = (f: ReportFilter) => dueReport(f, '2026-09-15').groups
-      .filter((g) => g.customer_id === c).reduce((n, g) => n + g.due, 0);
+    const due = (f: ReportFilter) => dueReport(f, '2026-09-15').rows
+      .filter((r) => r.customer_id === c).reduce((n, r) => n + r.balance_due, 0);
     assert.equal(due(EXPORT), 100);
     assert.equal(due(DOMESTIC), 7);
     assert.equal(due(ALL), 107);

@@ -6,10 +6,11 @@ import { fiscalYearRange } from '../services/numbering.js';
 import type { Response } from 'express';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import {
-  plannedReport, unscheduledReport, dispatchReport, dueReport, bookReport,
+  plannedReport, unscheduledReport, dispatchReport, dueReport, dueFacet, DUE_FILTERABLE, bookReport,
   type ReportFilter, type Pivot, type PivotRow, type DueReport,
   type BookDoc, type BookGroupBy, type BookReport,
 } from '../services/reports.js';
+import { readColumnFilters, isColumnOf } from '../services/columnFilters.js';
 import { priceHistory, type PriceHistory } from '../services/priceHistory.js';
 import {
   pivotProduction, PROD_OTHER, SHIFT_LABELS,
@@ -122,40 +123,29 @@ const currencyOf = (req: AuthedRequest) => String(req.query.currency ?? '').trim
  */
 const spocOf = (req: AuthedRequest) => String(req.query.spoc ?? '').trim();
 
-function dueXlsx(res: Response, d: DueReport, currency: string, spoc: string) {
-  const rows: Row[] = [];
+function dueXlsx(res: Response, d: DueReport, currency: string) {
   const status = (c: string | null) => (c === 'red' ? 'Overdue' : c === 'yellow' ? 'Due within 7 days' : c === 'green' ? 'Due in 8-14 days' : 'No due date');
-  for (const g of d.groups) {
-    if (currency && g.currency !== currency) continue;
-    // Narrowed to one person, the customer's own line is **their** invoices
-    // added up rather than the group's figure, or the file would state a
-    // total over rows it does not carry.
-    const dated = g.invoices.filter((i) => !spoc || i.spoc === spoc);
-    const undated = g.undated.invoices.filter((i) => !spoc || i.spoc === spoc);
-    if (!dated.length && !undated.length) continue;
-    for (const i of [...dated, ...undated]) {
-      rows.push({
-        customer: g.customer_name, spoc: i.spoc, currency: g.currency,
-        date: i.date, number: i.number, pi: i.pi_number,
-        amount: i.grand_total, collected: i.collected, credited: i.credited, due: i.balance_due,
-        eta: i.eta, due_date: i.due_date, basis: i.due_on_arrival ? 'on arrival' : '',
-        days: i.days_to_due, status: status(i.colour),
-      });
-    }
-    const invoiced = spoc ? dated.reduce((n, i) => n + i.grand_total, 0) : g.invoiced;
-    // Collected follows the invoiced figure rather than the due one: both are
-    // over the **dated** invoices in the window, which is what this sheet is
-    // of, where the balance also counts the undated ones listed below them.
-    const collected = spoc ? dated.reduce((n, i) => n + i.collected, 0) : g.collected;
-    const due = spoc
-      ? [...dated, ...undated].reduce((n, i) => n + i.balance_due, 0)
-      : g.due + g.undated.due;
-    rows.push({
-      customer: `${g.customer_name} Total`, spoc: '', currency: g.currency,
-      date: '', number: '', pi: '', amount: invoiced, collected, credited: null, due,
-      eta: '', due_date: '', basis: '', days: null, status: '',
-    });
-  }
+  /*
+   * **Flat, and no per-customer Total line** (2026-12-04, the client: *"I need
+   * customer wise in line"*). The file is one row per invoice carrying its own
+   * customer, which is the shape of the spreadsheet header they sent — a sheet
+   * to pivot in Excel, where a Total line among the rows is the one thing that
+   * gets in the way of pivoting it. The screen's *Subtotal per customer* tick
+   * is a screen affordance, as the three pivots' own already is.
+   *
+   * Every filter the screen is under has already narrowed `d.rows`, so the
+   * file holds what the screen holds by construction rather than by a second
+   * pass over the same rules.
+   */
+  const rows: Row[] = d.rows
+    .filter((i) => !currency || i.currency === currency)
+    .map((i) => ({
+      customer: i.customer_name, spoc: i.spoc, currency: i.currency,
+      date: i.date, number: i.number, pi: i.pi_number,
+      amount: i.grand_total, collected: i.collected, credited: i.credited, due: i.balance_due,
+      eta: i.eta, due_date: i.due_date, basis: i.due_on_arrival ? 'on arrival' : '',
+      days: i.days_to_due, status: status(i.colour),
+    }));
   /*
    * The client's own column list, in their own words (2026-12-04): Customer
    * name, CI date, CI Number, PI ref, Bill amount, Collected, Balance,
@@ -210,8 +200,35 @@ reportsRouter.get('/dispatch/export', requirePermission('invoice'), (req: Authed
   const { from, to } = dispatchRange(req);
   pivotXlsx(res, 'Dispatch by month', dispatchReport(filter(req, 'i.customer_id'), from, to), monthLabel, currencyOf(req), spocOf(req));
 });
+/**
+ * The sheet's header filters, read off the query string the same way every
+ * other list's are — so the rows, the tick lists and the download are narrowed
+ * by one description of what is on screen rather than by three.
+ */
+const dueFilters = (req: AuthedRequest) => readColumnFilters(req.query as Record<string, unknown>, DUE_FILTERABLE);
+
 reportsRouter.get('/due/export', requirePermission('payment'), (req: AuthedRequest, res) => {
-  dueXlsx(res, dueReport(filter(req, 'i.customer_id'), todayIso()), currencyOf(req), spocOf(req));
+  dueXlsx(res, dueReport(filter(req, 'i.customer_id'), todayIso(), 14, dueFilters(req)), currencyOf(req));
+});
+
+/**
+ * One column's tick list, over every *other* filter on the sheet — the
+ * proforma list's own `/facet`, answering the same shape (2026-12-04, the
+ * client: *"similar option to filter like in PI"*). A column this build does
+ * not know is refused by name, and one filtered by a range has no list to
+ * offer, which is said rather than answered with an empty one.
+ */
+reportsRouter.get('/due/facet', requirePermission('payment'), (req: AuthedRequest, res) => {
+  const column = String(req.query.column ?? '');
+  if (!isColumnOf(DUE_FILTERABLE, column)) {
+    return res.status(400).json({ error: `Not a filterable column: ${column}` });
+  }
+  if (DUE_FILTERABLE[column].kind !== 'values') {
+    return res.status(400).json({ error: `${column} is filtered by range, not by a list of values` });
+  }
+  return res.json(dueFacet(filter(req, 'i.customer_id'), todayIso(), column, dueFilters(req), {
+    search: String(req.query.search ?? ''),
+  }));
 });
 
 reportsRouter.get('/planned', requirePermission('proforma'), (req: AuthedRequest, res) => {
@@ -228,7 +245,7 @@ reportsRouter.get('/dispatch', requirePermission('invoice'), (req: AuthedRequest
 });
 
 reportsRouter.get('/due', requirePermission('payment'), (req: AuthedRequest, res) => {
-  res.json(dueReport(filter(req, 'i.customer_id'), todayIso()));
+  res.json(dueReport(filter(req, 'i.customer_id'), todayIso(), 14, dueFilters(req)));
 });
 
 
