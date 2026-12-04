@@ -14,8 +14,18 @@
  */
 import type { ReactNode } from 'react';
 
-/** Each entry is the inside of an `<svg>`: paths only, no attributes. */
-const PATHS: Record<string, ReactNode> = {
+/**
+ * Each entry is the inside of an `<svg>`: paths only, no attributes.
+ *
+ * **`satisfies` rather than an annotation**, so `IconName` below is the union
+ * of these names and not merely `string`. `Record<string, ReactNode>` widens
+ * `keyof` to `string`, which made `IconName` a type that constrained nothing
+ * — and that is how a sidebar entry came to ask for a `calendar` this set
+ * does not have, drawing an empty 16px square that neither `tsc` nor the lint
+ * said a word about (found 2026-12-04, in a render). The values are still
+ * checked; only the keys stop being thrown away.
+ */
+const PATHS = {
   // Dashboard — three bars.
   dashboard: <><path d="M5 20V10" /><path d="M12 20V4" /><path d="M19 20v-6" /></>,
   // Enquiry — a speech bubble with a question in it.
@@ -99,7 +109,7 @@ const PATHS: Record<string, ReactNode> = {
   // Reports — a pivot grid: a frame with a header rule and two column rules.
   chart: <><rect x="4" y="5" width="16" height="14" rx="1.5" /><path d="M4 10h16" /><path d="M10 10v9" /><path d="M15 10v9" /></>,
   power: <><path d="M12 3.5v8" /><path d="M7.2 6.6a7 7 0 1 0 9.6 0" /></>,
-};
+} satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof PATHS;
 
