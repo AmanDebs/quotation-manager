@@ -642,12 +642,29 @@ function Pivot({ view, data, currencies, spoc, subtotals, listUrl }: {
   }, `Commercial invoices by the month of their date, ${fmtDate(d.from)} to ${fmtDate(d.to)}. A cell opens the Receivables tracker for that customer and month.`);
 }
 
-const TINT: Record<DueColour, string> = {
-  red: 'bg-red-50 text-red-700',
-  yellow: 'bg-amber-50 text-amber-800',
-  green: 'bg-green-50 text-green-700',
+/**
+ * How near a due date is, **on the due date and nowhere else** (2026-12-08,
+ * the client with the sheet in front of them: *"Do not make whole line red
+ * just add red on due date"*).
+ *
+ * It was a tint across the whole row plus a dot beside the invoice number,
+ * and on their own book that is most of the sheet: nearly every row is
+ * overdue, so a rose band ran down the page and the one yellow row — the
+ * thing actually worth spotting — had to be found inside it. A signal that
+ * covers everything signals nothing.
+ *
+ * Text rather than a tinted cell, which is what *add red on due date* asks
+ * for and also what keeps the sheet readable: ten money columns beside a
+ * patchwork of coloured cells is a worse page than ten money columns beside
+ * one coloured date. The **dot went with the band** — with the date carrying
+ * it, a dot in the number column is the same fact said twice in two places,
+ * which is the one thing *just* rules out.
+ */
+const DUE_TEXT: Record<DueColour, string> = {
+  red: 'font-semibold text-red-700',
+  yellow: 'font-semibold text-amber-800',
+  green: 'font-semibold text-green-700',
 };
-const DOT: Record<DueColour, string> = { red: 'bg-red-500', yellow: 'bg-amber-400', green: 'bg-green-500' };
 
 /** What the Days column prints a row as, and what its tick list offers. */
 const DUE_STATUS_LABEL: Record<string, string> = {
@@ -777,11 +794,11 @@ function DueTable({ report, currencies, columns, facetQuery, subtotals, listUrl 
   const named = used.length > 1;
 
   const line = (inv: DueInvoice) => (
-    <tr key={inv.id} className={inv.colour ? TINT[inv.colour] : ''}>
+    <tr key={inv.id}>
       {/*
         Whose it is, on the row. Plain rather than brand-coloured: forty
-        names down the first column in the accent, half of them on a tinted
-        row, is the loudest thing on a sheet whose own signal is the tint.
+        names down the first column in the accent is the loudest thing on a
+        sheet whose own signal is one coloured date.
       */}
       <td className="whitespace-nowrap py-1.5 pr-3">
         <Link to={`/customers/${inv.customer_id}`} className="font-medium hover:underline">{inv.customer_name}</Link>
@@ -790,8 +807,6 @@ function DueTable({ report, currencies, columns, facetQuery, subtotals, listUrl 
       <td className="whitespace-nowrap py-1.5 pr-3">{inv.spoc || dash}</td>
       <td className="whitespace-nowrap py-1.5 pr-3">{fmtDate(inv.date)}</td>
       <td className="whitespace-nowrap py-1.5 pr-3">
-        {/* The dot is the invoice's own state, so it sits beside its number. */}
-        {inv.colour && <span className={`mr-2 inline-block h-2 w-2 rounded-full ${DOT[inv.colour]}`} />}
         <Link to={`/invoices/${inv.id}`} className="font-medium hover:underline">{inv.number}</Link>
       </td>
       {/*
@@ -828,11 +843,16 @@ function DueTable({ report, currencies, columns, facetQuery, subtotals, listUrl 
         the two can never name different days.
       */}
       <td className="whitespace-nowrap py-1.5 pr-3">{inv.eta ? fmtDate(inv.eta) : dash}</td>
-      <td className="whitespace-nowrap py-1.5 pr-3">
+      {/*
+        The one cell that carries the colour. `on arrival` stays at 70%
+        opacity, so it inherits the hue without competing with the date it
+        qualifies.
+      */}
+      <td className={`whitespace-nowrap py-1.5 pr-3 ${inv.colour ? DUE_TEXT[inv.colour] : ''}`}>
         {inv.due_date ? (
           <>
             {fmtDate(inv.due_date)}
-            {inv.due_on_arrival && <span className="ml-1 text-xs opacity-70">on arrival</span>}
+            {inv.due_on_arrival && <span className="ml-1 text-xs font-normal opacity-70">on arrival</span>}
           </>
         ) : (
           <span className="text-slate-300" title="Set a due date on the invoice, or an ETA on its dispatch">—</span>
@@ -954,13 +974,15 @@ function DueTable({ report, currencies, columns, facetQuery, subtotals, listUrl 
         </table>
       </Card>
       <p className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-xs text-slate-500">
-        <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.red}`} />Red — overdue</span>
-        <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.yellow}`} />Yellow — due within 7 days</span>
-        <span><span className={`mr-1 inline-block h-2 w-2 rounded-full ${DOT.green}`} />Green — due in 8 to 14 days</span>
+        {/* Drawn in the colour it names, so the legend is a sample of the
+            due-date column rather than a description of one. */}
+        <span className={DUE_TEXT.red}>{DUE_STATUS_LABEL.red}</span>
+        <span className={DUE_TEXT.yellow}>{DUE_STATUS_LABEL.yellow}</span>
+        <span className={DUE_TEXT.green}>{DUE_STATUS_LABEL.green}</span>
         <span>Window to {fmtDate(report.until)}. Due date is the one typed on the invoice, else the shipment's ETA.</span>
         {/* Why some rows carry no colour at all — stated rather than left to be worked out. */}
         {report.undated_count > 0 && (
-          <span>{report.undated_count} with no due date — untinted, and asked for on the Days filter.</span>
+          <span>{report.undated_count} with no due date — an em-dash in that column, and asked for on the Days filter.</span>
         )}
         <span>Collected is what has been banked — the proforma's advance included.</span>
       </p>
