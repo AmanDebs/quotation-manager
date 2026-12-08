@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import { db, transaction } from '../db/connection.js';
 import { nextNumber, exportChangeError } from '../services/numbering.js';
-import { computeTotals, round2 } from '../services/totals.js';
+import { computeTotals, round2, PIECES_ORDERED_SQL } from '../services/totals.js';
 import { receivedByLine } from '../services/stock.js';
 import { shortfallDraft } from '../services/purchasing.js';
+import { poLinkError } from '../services/procurement.js';
+import { canAccessCustomer, scopeClause } from '../middleware/scope.js';
 import { resolveCompanyId } from '../services/companies.js';
 import type { AuthedRequest } from '../middleware/auth.js';
 import { listBody } from '../services/pagination.js';
@@ -52,6 +54,13 @@ const numOrNull = (v: unknown) =>
 interface PoItemInput {
   material_id?: number | null;
   product_id?: number | null;
+  /**
+   * The sales order line this line is bought **for**, where it is back-to-back
+   * buying (2026-12-08). Null on almost every line — the factory-wide
+   * shortfall is the ordinary case. See services/procurement.ts.
+   */
+  order_id?: number | null;
+  order_line?: number | null;
   description?: string;
   color?: string;
   image?: string;
@@ -91,7 +100,16 @@ function partyError(v: (f: string) => unknown): string | null {
   return blank.length ? `${blank.join(', ')} ${blank.length > 1 ? 'are' : 'is'} blank.` : null;
 }
 
-function lineError(items: PoItemInput[]): string | null {
+function lineError(items: PoItemInput[], req: AuthedRequest): string | null {
+  // Whether the caller may see the sales order a line claims to be bought for.
+  // Written here rather than left out because the mount binds on nobody today
+  // (`purchasing: full` is the super admin's alone) — the rule lives where the
+  // answer is decided, so narrowing that cell later narrows this with it.
+  const visible = (orderId: number) => {
+    const o = db.prepare('SELECT customer_id FROM orders WHERE id = ?').get(orderId) as
+      { customer_id: number } | undefined;
+    return !!o && canAccessCustomer(req, Number(o.customer_id));
+  };
   for (const [i, it] of items.entries()) {
     const material = numOrNull(it.material_id);
     const product = numOrNull(it.product_id);
@@ -102,6 +120,10 @@ function lineError(items: PoItemInput[]): string | null {
     if (product && !db.prepare('SELECT id FROM products WHERE id = ?').get(product)) {
       return `Line ${i + 1}: that product no longer exists`;
     }
+    const badLink = poLinkError(
+      numOrNull(it.order_id), numOrNull(it.order_line), product, i + 1, visible,
+    );
+    if (badLink) return badLink;
   }
   return null;
 }
@@ -132,14 +154,19 @@ function saveItems(
   );
   db.prepare('DELETE FROM po_items WHERE po_id = ?').run(poId);
   const ins = db.prepare(
-    `INSERT INTO po_items (po_id, material_id, product_id, description, color, image, qty, unit,
+    `INSERT INTO po_items (po_id, material_id, product_id, order_id, order_line,
+                           description, color, image, qty, unit,
                            packs, pcs_per_pack, total_pcs, rate, tax_pct, amount, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   // What was bought is read back out of the *original* row by index:
   // computeTotals is not given it and does not reorder, so the index holds.
   totals.items.forEach((it, i) =>
     ins.run(poId, numOrNull(items[i]?.material_id), numOrNull(items[i]?.product_id),
+      // The link, validated by `lineError` before anything is written. A line
+      // naming no sales order stores NULL, which is every line already on file.
+      numOrNull(items[i]?.order_id),
+      numOrNull(items[i]?.order_id) == null ? null : numOrNull(items[i]?.order_line),
       it.description, String(items[i]?.color ?? '').trim(), String(items[i]?.image ?? ''), it.qty ?? null, it.unit ?? 'kg',
       it.packs ?? null, it.pcs_per_pack ?? null, it.total_pcs ?? null,
       Number(items[i]?.rate) || 0, it.tax_pct ?? 0, it.amount, i));
@@ -151,10 +178,15 @@ function getFull(id: number) {
   const po = db.prepare(`${listSql} WHERE p.id = ?`).get(id) as Record<string, unknown> | undefined;
   if (!po) return undefined;
   const items = db.prepare(
-    `SELECT i.*, m.name AS material_name, pr.name AS product_name, pr.unit AS product_unit
+    `SELECT i.*, m.name AS material_name, pr.name AS product_name, pr.unit AS product_unit,
+            so.number AS order_number, cu.name AS order_customer_name
      FROM po_items i
      LEFT JOIN materials m ON m.id = i.material_id
      LEFT JOIN products pr ON pr.id = i.product_id
+     -- LEFT on both: almost every line names no sales order, and one whose
+     -- order has since been deleted must still read back.
+     LEFT JOIN orders so ON so.id = i.order_id
+     LEFT JOIN customers cu ON cu.id = so.customer_id
      WHERE i.po_id = ? ORDER BY i.sort_order, i.id`
   ).all(id) as Record<string, unknown>[];
 
@@ -287,6 +319,54 @@ purchaseOrdersRouter.get('/prefill/from-shortfall', (req, res) => {
   }));
 });
 
+/**
+ * Which sales order lines a purchase of this product could be raised **for**
+ * (2026-12-08) — the picker behind the *For sales order* cell on the form.
+ *
+ * Measured on the server rather than filtered on the client, because the order
+ * book is paged: a list built from a page of it would offer the first fifty
+ * orders and hide the rest, and the desk would meet that on the first traded
+ * item they bought. The same reasoning the COA group picker and
+ * `/production-runs/options` already record.
+ *
+ * **Narrowed to the product being bought**, since `poLinkError` refuses any
+ * other — a picker that offers what the save will refuse is the
+ * form-offers-what-the-API-refuses trap this codebase records twice. Open
+ * orders only, goods lines only, and `already_bought` beside each so the desk
+ * can see what is on order rather than doing the subtraction in their head.
+ *
+ * **Declared above `/:id`**, or Express reads "order-lines" as an id.
+ */
+purchaseOrdersRouter.get('/order-lines', (req: AuthedRequest, res) => {
+  const productId = numOrNull(req.query.product_id);
+  if (!productId) return res.status(400).json({ error: 'Say which product is being bought' });
+  const scope = scopeClause(req, 'o.customer_id');
+  const rows = db.prepare(
+    `WITH li AS (
+       SELECT oi.order_id, oi.product_id, oi.is_charge, oi.scheduled_date,
+              ROW_NUMBER() OVER (PARTITION BY oi.order_id ORDER BY oi.sort_order, oi.id) - 1 AS pos,
+              ${PIECES_ORDERED_SQL('oi')} AS ordered
+         FROM order_items oi
+     )
+     SELECT o.id AS order_id, o.number AS order_number, o.date, o.spoc,
+            c.name AS customer_name, li.pos AS order_line, li.ordered,
+            li.scheduled_date AS promised,
+            COALESCE((
+              SELECT SUM(pi2.qty) FROM po_items pi2
+                JOIN purchase_orders po2 ON po2.id = pi2.po_id
+               WHERE pi2.order_id = o.id AND pi2.order_line = li.pos AND po2.status <> 'cancelled'
+            ), 0) AS already_bought
+       FROM li
+       JOIN orders o ON o.id = li.order_id
+       LEFT JOIN customers c ON c.id = o.customer_id
+      WHERE li.product_id = ? AND li.is_charge = 0
+        AND o.status NOT IN ('cancelled', 'completed')
+        ${scope.sql ? `AND (${scope.sql})` : ''}
+      ORDER BY o.date DESC, o.id DESC, li.pos`
+  ).all(productId, ...scope.params);
+  res.json(rows);
+});
+
 purchaseOrdersRouter.get('/:id', (req, res) => {
   const po = getFull(Number(req.params.id));
   if (!po) return res.status(404).json({ error: 'Purchase order not found' });
@@ -299,7 +379,7 @@ purchaseOrdersRouter.post('/', (req: AuthedRequest, res) => {
   if (!db.prepare('SELECT id FROM suppliers WHERE id = ?').get(Number(body.supplier_id))) {
     return res.status(400).json({ error: 'That supplier no longer exists' });
   }
-  const badLine = lineError(Array.isArray(body.items) ? body.items : []);
+  const badLine = lineError(Array.isArray(body.items) ? body.items : [], req);
   if (badLine) return res.status(400).json({ error: badLine });
   const badParty = partyError((f) => body[f]);
   if (badParty) return res.status(400).json({ error: badParty });
@@ -356,7 +436,7 @@ purchaseOrdersRouter.put('/:id', (req, res) => {
   // reason, as on an order, a proforma and an invoice.
   const badType = exportChangeError('purchase_order', existing, body.is_import);
   if (badType) return res.status(409).json({ error: badType });
-  const badLine = lineError(Array.isArray(body.items) ? body.items : []);
+  const badLine = lineError(Array.isArray(body.items) ? body.items : [], req);
   if (badLine) return res.status(400).json({ error: badLine });
   const v = (f: string, def: unknown = '') => body[f] ?? existing[f] ?? def;
   const badParty = partyError((f) => v(f));

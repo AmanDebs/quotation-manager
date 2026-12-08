@@ -1,5 +1,6 @@
 import { db } from '../db/connection.js';
 import { round2, piecesPerBillingUnit } from './totals.js';
+import { piecesPerUnit } from './procurement.js';
 import { LIVE_OK } from './production.js';
 
 /**
@@ -19,15 +20,26 @@ import { LIVE_OK } from './production.js';
  * them would either drift or need a sync — the two-books failure this codebase
  * refuses everywhere. So on hand is
  *
- *     made − dispatched + returned + adjusted
+ *     made + bought − dispatched + returned + adjusted
  *
  * over the records that exist: `production_entries` (live output only —
- * `LIVE_OK`, so a scrapped lot is not stock), `despatch_items` (through the
- * order line's position to its product, the chain's index rule),
- * `credit_note_items` on an **approved return** (the goods came back), and
- * the one table this file adds. Three of the four are events somebody else
- * already records for their own reasons; nothing here asks the floor to type
- * a thing twice.
+ * `LIVE_OK`, so a scrapped lot is not stock), `po_receipts` on a purchase
+ * line naming a **product** (bought-in goods arriving), `despatch_items`
+ * (through the order line's position to its product, the chain's index
+ * rule), `credit_note_items` on an **approved return** (the goods came
+ * back), and the one table this file adds. Four of the five are events
+ * somebody else already records for their own reasons; nothing here asks
+ * the floor to type a thing twice.
+ *
+ * **The `bought` term landed 2026-12-08** and closes a hole open since this
+ * file was written: a purchase receipt reached the stock ledger only
+ * `if (line.material_id)`, so buying a finished or semi-finished **product**
+ * in recorded the delivery against the purchase order and nothing against
+ * the shelf. Measured before the fix, a traded product read **−50,000**
+ * after one dispatch and only a hand-typed stock count could ever correct
+ * it. Aglo buys finished goods in — the reference purchase order the
+ * purchasing module was built against is for preforms — so this was not a
+ * corner case, it was every traded item the company sells.
  *
  * **What is stored is an act, not an observation.** `fg_adjustments` holds an
  * opening balance and a stock count: somebody went to the shed and counted,
@@ -60,6 +72,8 @@ export interface FgRow {
   location_id: number | null;
   location_name: string | null;
   made: number;
+  /** Bought in and received, from a purchase line naming this product. */
+  bought: number;
   dispatched: number;
   returned: number;
   adjusted: number;
@@ -87,11 +101,11 @@ function piecesOf(it: { qty: number | null; unit: string; total_pcs: number | nu
 const key = (productId: number, locationId: number | null) => `${productId}|${locationId ?? 'x'}`;
 
 export function finishedGoods(opts: { locationId?: number | null; productId?: number | null } = {}): FgReport {
-  type Acc = { made: number; dispatched: number; returned: number; adjusted: number };
+  type Acc = { made: number; bought: number; dispatched: number; returned: number; adjusted: number };
   const acc = new Map<string, Acc & { product_id: number; location_id: number | null }>();
   const at = (productId: number, locationId: number | null) => {
     const k = key(productId, locationId);
-    if (!acc.has(k)) acc.set(k, { product_id: productId, location_id: locationId, made: 0, dispatched: 0, returned: 0, adjusted: 0 });
+    if (!acc.has(k)) acc.set(k, { product_id: productId, location_id: locationId, made: 0, bought: 0, dispatched: 0, returned: 0, adjusted: 0 });
     return acc.get(k)!;
   };
   const unplaced = { dispatched: 0, returned: 0 };
@@ -104,6 +118,42 @@ export function finishedGoods(opts: { locationId?: number | null; productId?: nu
       GROUP BY w.product_id, w.location_id`
   ).all() as { product_id: number; location_id: number | null; qty: number }[]) {
     at(r.product_id, r.location_id).made += Number(r.qty);
+  }
+
+  /*
+   * Bought: a purchase receipt against a line naming a product, at the plant
+   * that took the delivery (`po_receipts.location_id`, which the Receive
+   * dialog already asks for).
+   *
+   * Reached by the purchase line's **position**, the same walk every other
+   * link in this chain uses and the one `receivedByLine` already reads, since
+   * saving a purchase order deletes and reinserts its lines.
+   *
+   * A receipt is counted in the purchase line's own **billing unit**, so it is
+   * converted by that line's basis; a weight-billed line contributes
+   * **nothing rather than a guess** — kilos of resin are not pieces on a
+   * shelf, and this ledger counts pieces. A cancelled purchase is skipped:
+   * goods that arrived against an order later cancelled are a correction
+   * somebody makes with a stock count, not something to infer here.
+   */
+  for (const r of db.prepare(
+    `SELECT pi.product_id, r.location_id, r.qty,
+            pi.qty AS line_qty, pi.unit, pi.total_pcs, pi.pcs_per_pack
+       FROM po_receipts r
+       JOIN (
+         SELECT po_id, product_id, qty, unit, total_pcs, pcs_per_pack,
+                ROW_NUMBER() OVER (PARTITION BY po_id ORDER BY sort_order, id) - 1 AS pos
+           FROM po_items
+       ) pi ON pi.po_id = r.po_id AND pi.pos = r.po_line
+       JOIN purchase_orders po ON po.id = r.po_id
+      WHERE pi.product_id IS NOT NULL AND po.status <> 'cancelled'`
+  ).all() as {
+    product_id: number; location_id: number | null; qty: number;
+    line_qty: number | null; unit: string; total_pcs: number | null; pcs_per_pack: number | null;
+  }[]) {
+    const per = piecesPerUnit({ qty: r.line_qty, unit: r.unit, total_pcs: r.total_pcs, pcs_per_pack: r.pcs_per_pack });
+    if (per == null) continue;
+    at(r.product_id, r.location_id).bought += (Number(r.qty) || 0) * per;
   }
 
   // Dispatched: each trip line, through the order line at that position to
@@ -169,10 +219,11 @@ export function finishedGoods(opts: { locationId?: number | null; productId?: nu
       location_id: a.location_id,
       location_name: a.location_id == null ? null : (locations.get(a.location_id) ?? null),
       made: round2(a.made),
+      bought: round2(a.bought),
       dispatched: round2(a.dispatched),
       returned: round2(a.returned),
       adjusted: round2(a.adjusted),
-      on_hand: round2(a.made - a.dispatched + a.returned + a.adjusted),
+      on_hand: round2(a.made + a.bought - a.dispatched + a.returned + a.adjusted),
     }))
     .sort((x, y) => x.product_name.localeCompare(y.product_name)
       || (x.location_name ?? '~').localeCompare(y.location_name ?? '~'));

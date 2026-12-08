@@ -5,6 +5,7 @@ import { qcBlockError, specOwner } from './qc.js';
 import { advanceBlockError } from './despatchLimits.js';
 import { approvalsForOrders, deskApprovalError } from './dispatchApproval.js';
 import { invoicesByLine, type InvoiceRef } from './documentChain.js';
+import { boughtForLines, type BuyLine } from './procurement.js';
 import { scopeClause } from '../middleware/scope.js';
 import type { AuthedRequest } from '../middleware/auth.js';
 
@@ -95,8 +96,23 @@ export interface ReadyLine {
   product_name: string | null;
   description: string;
   color: string;
-  /** The live jobs that made it. Never empty: output implies a live job. */
+  /**
+   * The live jobs that made it. Empty on a **bought-in** line, which raises
+   * none — the one case where this is not a fault, and why the Work Order
+   * column reads an em-dash there rather than being absent.
+   */
   jobs: ReadyJob[];
+  /** `products.made_here = 0`: bought in rather than made here. */
+  bought_in: boolean;
+  /**
+   * What the `made` figure beside it actually is — `made` on the floor,
+   * `received` against a purchase raised for the line, or `ordered` where a
+   * traded line has no purchase at all and so nothing to wait for. A screen
+   * showing *Made* over a bought-in row would be stating the wrong fact.
+   */
+  supply_source: 'made' | 'received' | 'ordered';
+  /** The purchase raised for this line, where there is one, with its dates. */
+  buy: BuyLine | null;
   /** All in pieces, by `piecesOrdered`'s one rule. */
   ordered: number;
   made: number;
@@ -161,15 +177,42 @@ export interface ReadyLine {
  * Charge lines are excluded outright, as everywhere else. Cancelled and
  * completed orders are skipped: there is nothing left to load against either.
  *
- * **And so is a bought-in line** (`made_here = 0`; 2026-10-08, the client:
- * *"leave them out"*). Such a line raises no job and `qcBlockError` skips it,
- * so there is no production record to wait on — it is shippable from the day
- * the order is booked and would sit here permanently until somebody shipped
- * it. That made the queue a list of open order lines rather than a list of
- * things that have just become ready, which is the one thing it is for. **The
- * consequence, stated rather than discovered**: a traded item never appears
- * here, and its trip is recorded from the register or the order book as
- * before. This queue is what the *floor* has finished and not yet shipped.
+ * **A bought-in line is here too, and its supply is what arrived** (2026-12-08).
+ * It was excluded outright on 2026-10-08 at the client's word — *"leave them
+ * out"* — because such a line raises no job, so it was shippable from the day
+ * the order was booked and would sit on the queue permanently rather than
+ * ever *becoming* ready. Two things changed that reading.
+ *
+ * The **release** did not exist when that was said: it shipped hours later
+ * the same day, and it is the event a traded line was missing. A traded line
+ * now lands on the desk's queue, the desk releases it, and it leaves — which
+ * is a queue that empties, the whole objection.
+ *
+ * And the exclusion had grown a **trap**. `POST /:id/dispatch-approval` reads
+ * this function to decide what may be released, and `advanceBlockError` is
+ * waived only by a release — so a traded line on an order asking for an
+ * advance could not be released, could not be waived, and **could not be
+ * dispatched by any route**. Measured before this: two orders with identical
+ * terms and identical money owing, the made-here one shipping 201 and the
+ * traded one refused 409 with no way out but recording the payment.
+ *
+ * So the supply of a bought-in line is, in order:
+ *
+ * - **what has arrived** against a purchase raised for that line
+ *   (`services/procurement.ts`) — the honest mirror of the floor finishing a
+ *   made line, and a dated event rather than an estimate;
+ * - **what was ordered**, where no purchase names the line at all. Nothing is
+ *   on order and nothing is being made, so there is nothing to wait for, and
+ *   reading silence as *not ready* is what built the trap. **Stated rather
+ *   than left to be discovered**: on a catalogue flagged bought-in as widely
+ *   as this one, that puts every open traded line on the desk's *Awaiting
+ *   approval* tab from the day its order is booked. It is one condition here
+ *   to drop if that reads as noise — but it is the safe direction, nothing
+ *   being left unshippable.
+ *
+ * A line whose purchase is **placed and not yet arrived** is in neither
+ * queue, which is the case the 2026-10-08 objection was really about: there
+ * is genuinely nothing to load.
  */
 const CANDIDATE_SQL = `
   WITH li AS (
@@ -201,7 +244,6 @@ const CANDIDATE_SQL = `
   JOIN orders o ON o.id = li.order_id
   LEFT JOIN customers c ON c.id = o.customer_id
   WHERE li.is_charge = 0
-    AND li.made_here = 1
     AND o.status NOT IN ('cancelled', 'completed')`;
 
 /** The live jobs on a line, for the half of this the client asked to be linked. */
@@ -265,13 +307,33 @@ export function readyLines(
    * ship more than the buyer asked for. The dispatch form's own ±10% ceiling
    * is a tolerance for what somebody types, not a target.
    */
+  /*
+   * What is bought for these lines, asked once for the whole queue — the N+1
+   * this codebase keeps bounding. Asked over every order in the answer rather
+   * than only the traded ones: a made-here line can legitimately carry a
+   * purchase too (an outsourced run), and the dates are worth having there.
+   */
+  const buys = boughtForLines([...new Set(rows.map((r) => r.order_id))]);
+
   const candidates = rows
     .map((r) => {
       const ordered = round2(Number(r.ordered) || 0);
-      const made = round2(Number(r.made) || 0);
       const sent = round2(Number(r.sent) || 0);
+      const buy = buys.get(`${r.order_id}:${r.line}`) ?? null;
+      const boughtIn = !Number(r.made_here);
+      /*
+       * A made-here line's supply is its live output. A bought-in line's is
+       * what arrived against the purchase raised for it, or what was ordered
+       * where no purchase names it — see the rule at the head of this file.
+       */
+      const made = boughtIn
+        ? (buy ? round2(buy.received_pcs) : ordered)
+        : round2(Number(r.made) || 0);
       const supply = Math.min(made, ordered);
-      return { r, ordered, made, sent, supply, outstanding: round2(Math.max(0, supply - sent)) };
+      const source: 'made' | 'received' | 'ordered' =
+        !boughtIn ? 'made' : buy ? 'received' : 'ordered';
+      return { r, ordered, made, sent, supply, boughtIn, buy, source,
+               outstanding: round2(Math.max(0, supply - sent)) };
     })
     .filter((c) => c.outstanding > 0);
 
@@ -354,6 +416,9 @@ export function readyLines(
       description: c.r.description,
       color: c.r.color,
       jobs: jobs.get(`${c.r.order_id}:${c.r.line}`) ?? [],
+      bought_in: c.boughtIn,
+      supply_source: c.source,
+      buy: c.buy,
       ordered: c.ordered,
       made: c.made,
       sent: c.sent,
@@ -467,7 +532,18 @@ export function qcQueue(req: AuthedRequest): {
    */
   const want = String(req.query?.export ?? '');
   const all = readyLines(req).rows
-    .filter((r) => (want === '1' ? r.is_export === 1 : want === '0' ? r.is_export === 0 : true));
+    .filter((r) => (want === '1' ? r.is_export === 1 : want === '0' ? r.is_export === 0 : true))
+    /*
+     * **A bought-in line is not Quality's business** (2026-12-08). Such lines
+     * joined `readyLines` on that date so the sales desk could release them;
+     * `qcBlockError` has skipped them since 2026-09-11, because there is
+     * nothing made here to have inspected and the supplier's own certificate
+     * is the paper that covers them. Without this they would carry no
+     * `qc_hold` and so fall into the lists below — above all into *No
+     * specification yet*, which would ask Quality to write tolerances for
+     * every traded item in the catalogue.
+     */
+    .filter((r) => !r.bought_in);
   const rows = all.filter((r) => r.qc_hold);
   const rest = all.filter((r) => !r.qc_hold);
 

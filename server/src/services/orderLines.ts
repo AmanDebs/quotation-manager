@@ -6,6 +6,7 @@ import { countOf } from './pagination.js';
 import { monthsBetween } from './months.js';
 import { round2 } from './totals.js';
 import { LIVE_OK, JOB_START, JOB_END } from './production.js';
+import { BUY_DATES_SQL } from './procurement.js';
 import {
   columnWhere, readColumnFilters, facetOver, isColumnOf,
   type ColumnFilterSet, type ColumnSpecs, type Facet, type FacetValue,
@@ -58,6 +59,14 @@ export interface OrderLine {
    */
   job_start: string | null;
   job_end: string | null;
+  /** When the purchase bought for this line was placed, where there is one. */
+  buy_placed?: string | null;
+  /** When it is expected from the supplier. */
+  buy_expected?: string | null;
+  /** When it actually arrived, or null while nothing has. */
+  buy_received?: string | null;
+  /** `jobs` | `buy` | `none` — what the two dates above were read from. */
+  date_source?: 'jobs' | 'buy' | 'none';
   /**
    * The same two read from the plan alone, so the screen can say which of the
    * dates beside it is a revision and show what it replaced rather than
@@ -269,7 +278,28 @@ const SQL = `
     -- rather than the correlated subqueries above, and safe where those are
     -- necessary because it is grouped: one row per (order, line) whatever the
     -- job count, so a split run cannot multiply the line.
-    j.job_start, j.job_end, j.planned_start, j.planned_end
+    -- The line's own start and finish, **whatever makes it**: the floor's
+    -- jobs where it is made here, and the purchase bought for it where it is
+    -- traded (2026-12-08). Before this a traded line read null in both and
+    -- there was no box anywhere to type one into, those columns being the
+    -- work order's and a bought-in line raising none.
+    --
+    -- The fall-through is the date that stands, exactly as JOB_END
+    -- already means for a job: a purchase reads its arrival where the goods
+    -- have come in and its expected date until they do. So planned_end
+    -- keeps the expectation and the order book's own slip marker then says
+    -- by how much a delivery was late, with no client change at all.
+    COALESCE(j.job_start, b.buy_placed) AS job_start,
+    COALESCE(j.job_end, b.buy_received, b.buy_expected) AS job_end,
+    j.planned_start,
+    COALESCE(j.planned_end, b.buy_expected) AS planned_end,
+    b.buy_placed, b.buy_expected, b.buy_received,
+    -- Which of the two the dates came from, so a screen can say it is reading
+    -- a purchase rather than the plant's own plan — the rule
+    -- ORDER_DUE_SOURCE already follows one document up.
+    CASE WHEN j.job_start IS NOT NULL OR j.job_end IS NOT NULL THEN 'jobs'
+         WHEN b.buy_placed IS NOT NULL THEN 'buy'
+         ELSE 'none' END AS date_source
   FROM lines l
   JOIN orders o ON o.id = l.order_id
   -- LEFT, and grouped on its own side: a line nothing has been invoiced
@@ -285,6 +315,9 @@ const SQL = `
      WHERE status <> 'cancelled'
      GROUP BY order_id, order_line
   ) j ON j.order_id = o.id AND j.order_line = l.pos
+  -- And what was bought for it. Grouped on its own side like the jobs beside
+  -- it, so a line bought on two purchase orders stays one row.
+  LEFT JOIN (${BUY_DATES_SQL}) b ON b.order_id = o.id AND b.order_line = l.pos
   JOIN customers c ON c.id = o.customer_id
   LEFT JOIN companies co ON co.id = o.company_id
   -- LEFT: a custom line names no product and must still list.

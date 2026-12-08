@@ -53,6 +53,106 @@ const emptyDraft = (suppliers: Supplier[], locations: Location[]): PoDraft => ({
   payment_terms: '', notes: '', column_config: newColumnConfig(), items: [emptyPoItem()],
 });
 
+/** A sales order line a purchase of this product could be raised for. */
+interface LinkOption {
+  order_id: number;
+  order_line: number;
+  order_number: string;
+  customer_name: string;
+  date: string;
+  spoc: string;
+  ordered: number;
+  already_bought: number;
+  promised: string;
+}
+
+const linkKey = (orderId?: number | null, line?: number | null) =>
+  orderId ? `${orderId}:${line ?? 0}` : '';
+
+/**
+ * Who this line is being bought **for** (2026-12-08).
+ *
+ * It sits **under the product picker rather than in a column of its own**, and
+ * that is a width decision as much as a reading one: this table already
+ * carries up to twelve columns and scrolls inside its card, and a thirteenth
+ * would cost every line of every purchase order to serve the back-to-back ones
+ * — where under the cell that says *what* is being bought, *who for* reads as
+ * the qualification it is and costs nothing across.
+ *
+ * **Offered only on a line naming a product**, because `poLinkError` refuses
+ * any other: a material cannot be bought for a sales order line, nor can a
+ * custom line, and offering what the save would refuse is the
+ * form-offers-what-the-API-refuses trap this codebase records twice.
+ *
+ * The options are **measured on the server** (`/purchase-orders/order-lines`),
+ * since the order book is paged and a list built from a page of it would
+ * silently stop at fifty orders.
+ */
+function ForSalesOrder({ productId, item, onChange }: {
+  productId: number | null | undefined;
+  item: PoItem;
+  onChange: (patch: Partial<PoItem>) => void;
+}) {
+  const { data, isLoading } = useQuery<LinkOption[]>({
+    queryKey: ['po-order-lines', productId],
+    queryFn: () => api.get(`/api/purchase-orders/order-lines?product_id=${productId}`),
+    enabled: !!productId,
+  });
+  if (!productId) return null;
+  const options = data ?? [];
+  const picked = linkKey(item.order_id, item.order_line);
+  /*
+   * A link already on the line whose order has since closed is **kept and
+   * named** rather than dropped, the `unitOptions` rule: a saved document
+   * states what it states, and silently blanking it would lose the one fact
+   * the dates and the stock on that order are read from.
+   */
+  const offList = !!picked && !options.some((o) => linkKey(o.order_id, o.order_line) === picked);
+  return (
+    <div className="mt-1">
+      <Select
+        className="w-full text-[10.5px]"
+        value={picked}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (!v) return onChange({ order_id: null, order_line: null });
+          const [o, l] = v.split(':');
+          onChange({ order_id: Number(o), order_line: Number(l) });
+        }}
+      >
+        <option value="">— for stock, not a sales order —</option>
+        {offList && (
+          <option value={picked}>
+            {item.order_number ? `${item.order_number} line ${(item.order_line ?? 0) + 1}` : `Sales order #${item.order_id}`}
+            {' — no longer open'}
+          </option>
+        )}
+        {options.map((o) => (
+          <option key={linkKey(o.order_id, o.order_line)} value={linkKey(o.order_id, o.order_line)}>
+            {o.order_number} line {o.order_line + 1} · {o.customer_name}
+            {o.already_bought > 0 ? ` · ${o.already_bought} already on order` : ''}
+          </option>
+        ))}
+      </Select>
+      {/*
+        * Said rather than left to be discovered, because this is the whole
+        * point of the link: it is what gives the traded line its dates, puts
+        * the goods on the shelf when they arrive, and tells Logistics they may
+        * go.
+        */}
+      <p className="mt-0.5 text-[10px] leading-3 text-slate-400">
+        {isLoading
+          ? 'Looking for open sales orders…'
+          : picked
+            ? 'Its expected and arrival dates show on that sales order line'
+            : options.length
+              ? `${options.length} open sales order line${options.length === 1 ? '' : 's'} want this`
+              : 'No open sales order needs this'}
+      </p>
+    </div>
+  );
+}
+
 export default function PurchaseOrderFormPage() {
   const { id } = useParams();
   const isNew = !id;
@@ -239,16 +339,25 @@ export default function PurchaseOrderFormPage() {
 
   /** Picking either master fills the unit from **that master's** own column. */
   const pickItem = (i: number, value: string) => {
-    if (!value) return setItem(i, { material_id: null, product_id: null });
+    /*
+     * Changing what is bought clears who it is bought **for**: `poLinkError`
+     * refuses a link whose product does not match the sales order line, so a
+     * form that kept it would produce exactly the refusal it is meant to
+     * prevent.
+     */
+    if (!value) return setItem(i, { material_id: null, product_id: null, order_id: null, order_line: null });
     const [kind, rawId] = value.split(':');
     const mid = Number(rawId);
     if (kind === 'm') {
       const m = materials.find((x) => x.id === mid);
-      setItem(i, { material_id: mid, product_id: null, description: m?.name ?? '', color: '', image: '', unit: m?.unit || 'kg' });
+      setItem(i, { material_id: mid, product_id: null, order_id: null, order_line: null, description: m?.name ?? '', color: '', image: '', unit: m?.unit || 'kg' });
     } else {
       const p = products.find((x) => x.id === mid);
       setItem(i, {
         material_id: null, product_id: mid, description: p?.name ?? '', color: p?.color ?? '', unit: p?.unit || 'unit',
+        // A different product is a different line, so the link goes with it.
+        order_id: draft.items[i]?.product_id === mid ? draft.items[i]?.order_id : null,
+        order_line: draft.items[i]?.product_id === mid ? draft.items[i]?.order_line : null,
         // The catalogue's photo unless one was already put on the line.
         image: draft.items[i]?.image || p?.image || '',
         pcs_per_pack: p?.pcs_per_pack ?? null,
@@ -543,6 +652,11 @@ export default function PurchaseOrderFormPage() {
                         value={itemKey(it)}
                         options={buyOptions}
                         onChange={(v) => pickItem(i, v)}
+                      />
+                      <ForSalesOrder
+                        productId={it.product_id}
+                        item={it}
+                        onChange={(patch) => setItem(i, patch)}
                       />
                     </td>
                     {/* A pick overwrites it with the catalogue's name, which is

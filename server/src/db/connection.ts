@@ -215,6 +215,12 @@ addColumnIfMissing('po_items', 'pcs_per_pack', 'REAL');
 addColumnIfMissing('po_items', 'total_pcs', 'REAL');
 addColumnIfMissing('po_items', 'color', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('po_items', 'image', "TEXT NOT NULL DEFAULT ''");
+// The sales order line a purchase is raised **for** (2026-12-08). Nullable,
+// and blank on every line already on file, so an unlinked purchase behaves
+// exactly as it always has — which is what made this safe over a live book.
+// See services/procurement.ts for what the link answers.
+addColumnIfMissing('po_items', 'order_id', 'INTEGER');
+addColumnIfMissing('po_items', 'order_line', 'INTEGER');
 // What was done to make it (2026-09), a fourth master on the job beside the
 // location, the machine and the mould.
 addColumnIfMissing('work_orders', 'process_id', 'INTEGER');
@@ -977,6 +983,15 @@ for (const t of ['quotations', 'proforma_invoices', 'orders', 'commercial_invoic
 db.exec('CREATE INDEX IF NOT EXISTS idx_invoices_order ON commercial_invoices(order_id)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_proformas_order ON proforma_invoices(order_id)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id)');
+/*
+ * And the traded half of the same walk: every reader of a bought-in line asks
+ * *what is on order for this sales order line* (`services/procurement.ts`),
+ * which is a scan of `po_items` without it. Here rather than in `schema.sql`
+ * for the reason the block above states — the column is a migrated one, so an
+ * index naming it in that file would refuse to start on any database created
+ * before today.
+ */
+db.exec('CREATE INDEX IF NOT EXISTS idx_po_items_order ON po_items(order_id, order_line)');
 
 // Starter note presets so the feature is useful immediately.
 const presetRow = db.prepare('SELECT id, note_presets FROM companies WHERE is_default = 1 ORDER BY id LIMIT 1').get() as

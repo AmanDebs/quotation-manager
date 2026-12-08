@@ -12,8 +12,13 @@
  *   - is **never asked for a QC pass** (`qcBlockError`), so it ships
  *     uninspected — right for a traded good, which has no job by nature, and a
  *     hole in the gate for one this plant actually moulds;
- *   - **never reaches the Ready to dispatch queue** (`readyLines`, 2026-10-08),
- *     so nobody is notified when it is finished.
+ *   - and until 2026-12-08 **never reached the Ready to dispatch queue** at
+ *     all (`readyLines`), so nobody was notified when it was ready and the
+ *     sales desk could not release it. It is on that queue now, where its
+ *     supply is what **arrived** against a purchase raised for the line
+ *     (`services/procurement.ts`) rather than what the floor made — so a
+ *     wrongly ticked product is now also one whose readiness is measured off
+ *     a purchase order nobody is going to raise.
  *
  * The flag cannot be set wrongly by silence: `madeHere(undefined)` is 1 on both
  * the POST and the PUT, the column's default is 1, and neither importer writes

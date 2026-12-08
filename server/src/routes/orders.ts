@@ -1438,6 +1438,17 @@ ordersRouter.delete('/:id', (req: AuthedRequest, res) => {
     // cease to exist. Keyed on order_id, hence first.
     syncProformaUnordered(id);
     db.prepare('UPDATE proforma_invoices SET order_id = NULL WHERE order_id = ?').run(id);
+    /*
+     * And release any purchase bought **for** this order's lines (2026-12-08),
+     * the same move one table over. A purchase order is a commitment to a
+     * supplier: the goods were bought and will still arrive, so the honest
+     * answer is to forget which sales order they were for rather than to
+     * refuse the delete or to cascade and destroy somebody's buying. Without
+     * this the foreign key would reach the user as a 409 about a table they
+     * were not editing — and only on a fresh install, since the migrated
+     * column carries no constraint, which is the worse half of the two.
+     */
+    db.prepare('UPDATE po_items SET order_id = NULL, order_line = NULL WHERE order_id = ?').run(id);
     db.prepare('DELETE FROM order_items WHERE order_id = ?').run(id);
     db.prepare('DELETE FROM orders WHERE id = ?').run(id);
   });

@@ -1656,6 +1656,14 @@ CREATE TABLE IF NOT EXISTS po_items (
   rate REAL NOT NULL DEFAULT 0,
   tax_pct REAL NOT NULL DEFAULT 0,
   amount REAL NOT NULL DEFAULT 0,
+  -- The sales order line this is bought **for** (2026-12-08: traded goods had
+  -- no dates, no stock and no way to be released, because nothing tied a
+  -- purchase to the order that needed it). Both nullable, and blank on almost
+  -- every line: buying resin against the factory-wide shortfall is the
+  -- ordinary case and is unchanged. `order_line` is the line's **position**,
+  -- like every other link in this chain. See services/procurement.ts.
+  order_id INTEGER REFERENCES orders(id),
+  order_line INTEGER,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 

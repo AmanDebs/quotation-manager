@@ -89,6 +89,13 @@ export default function FinishedGoodsPage() {
                   <th className="pb-2 pr-3">Product</th>
                   <th className="pb-2 pr-3">Plant</th>
                   <th className="pb-2 pr-3 text-right">Made</th>
+                  {/* Bought in (2026-12-08): on a traded product it is the
+                      whole of the shelf, and before it such a product read
+                      negative for ever. Drawn always rather than only where
+                      some row has one — it is a term of the arithmetic beside
+                      it, and a column that came and went would make the
+                      subtraction unreadable. */}
+                  <th className="pb-2 pr-3 text-right">Bought in</th>
                   <th className="pb-2 pr-3 text-right">Dispatched</th>
                   <th className="pb-2 pr-3 text-right">Returned</th>
                   <th className="pb-2 pr-3 text-right">Counted</th>
@@ -105,6 +112,7 @@ export default function FinishedGoodsPage() {
                     </td>
                     <td className="py-2 pr-3">{r.location_name ?? <span className="text-slate-400">Plant not recorded</span>}</td>
                     <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{fmtQty(r.made)}</td>
+                    <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{r.bought ? `+${fmtQty(r.bought)}` : '—'}</td>
                     <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{r.dispatched ? `−${fmtQty(r.dispatched)}` : '—'}</td>
                     <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{r.returned ? `+${fmtQty(r.returned)}` : '—'}</td>
                     <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{r.adjusted ? `${r.adjusted > 0 ? '+' : '−'}${fmtQty(Math.abs(r.adjusted))}` : '—'}</td>
@@ -122,9 +130,10 @@ export default function FinishedGoodsPage() {
             </table>
           )}
           <p className="mt-2 text-xs text-slate-400">
-            Made is live output from the shift log (a scrapped batch is not stock); Dispatched is every trip line, placed against
-            the order line’s product; Returned is what an approved credit note brought back. A figure below zero means more left
-            than the record says was made — usually stock made before this app — and an opening balance is the correction.
+            Made is live output from the shift log (a scrapped batch is not stock); Bought in is what arrived against a purchase
+            order naming the product; Dispatched is every trip line, placed against the order line’s product; Returned is what an
+            approved credit note brought back. A figure below zero means more left than the record says arrived — usually stock
+            from before this app, or goods shipped with no purchase recorded — and an opening balance is the correction.
           </p>
         </Card>
       )}

@@ -401,12 +401,33 @@ function ReadyTable({ rows, canLink, onRecord, onRelease, busy }: {
                 {r.product_name || r.description || '—'}
               </td>
               <td className="whitespace-nowrap py-2 pr-3">{r.color || <span className="text-slate-300">—</span>}</td>
-              {/* The half the client asked to be connected. A job a login
-                  cannot open is named rather than linked — a link that only
-                  ever answers 403 is worse than plain text. The dash is
-                  defensive: output implies a live job, so every row has one. */}
+              {/*
+                * What is supplying the line. The half the client asked to be
+                * connected: a job a login cannot open is named rather than
+                * linked, since a link that only ever answers 403 is worse than
+                * plain text.
+                *
+                * **A bought-in line names its purchase instead** (2026-12-08),
+                * because it raises no job — the one case where an empty cell
+                * here is not a fault. Never linked: Logistics hold the only
+                * `dispatch: full` cell besides the super admin's and
+                * `purchasing: none`, so a purchase order is a page they cannot
+                * open. The supplier rides the hover.
+                */}
               <td className="whitespace-nowrap py-2 pr-3">
-                {r.jobs.length === 0
+                {r.bought_in ? (
+                  r.buy
+                    ? (
+                      <span
+                        className="text-slate-500"
+                        title={`Bought from ${r.buy.orders.map((o) => o.supplier_name).filter(Boolean).join(', ') || 'a supplier'}`
+                          + (r.buy.received ? ` · arrived ${fmtDate(r.buy.received)}` : r.buy.expected ? ` · expected ${fmtDate(r.buy.expected)}` : '')}
+                      >
+                        {r.buy.orders.map((o) => o.number).join(', ')}
+                      </span>
+                    )
+                    : <span className="text-slate-400" title="Bought in, with no purchase order recorded against this line">bought in</span>
+                ) : r.jobs.length === 0
                   ? <span className="text-slate-300">—</span>
                   : r.jobs.map((j, i) => (
                     <span key={j.id}>

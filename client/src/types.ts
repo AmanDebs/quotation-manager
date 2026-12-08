@@ -730,6 +730,17 @@ export interface PoItem {
    */
   material_id: number | null;
   product_id?: number | null;
+  /**
+   * The sales order line this is bought **for** (2026-12-08) — back-to-back
+   * buying, which is how a traded item gets dates, stock and a place in the
+   * dispatch queue. Null on almost every line: buying against the
+   * factory-wide shortfall is the ordinary case.
+   */
+  order_id?: number | null;
+  order_line?: number | null;
+  /** Read back by the server so the form can name what it is linked to. */
+  order_number?: string | null;
+  order_customer_name?: string | null;
   description: string;
   /** The colour bought (2026-09-20); from the catalogue on a pick, typed over where the supplier's word differs. */
   color?: string;
@@ -844,6 +855,24 @@ export interface ReadyLine {
    * server. Zero means the next act is on the job itself.
    */
   jobs: { id: number; number: string; status: string; unlotted: number }[];
+  /** `products.made_here = 0`: bought in rather than made here. */
+  bought_in: boolean;
+  /**
+   * What the `made` figure actually is — made on the floor, received against
+   * a purchase raised for the line, or ordered where a traded line has no
+   * purchase at all and so nothing to wait for.
+   */
+  supply_source: 'made' | 'received' | 'ordered';
+  /** The purchase raised for this line, with its dates, where there is one. */
+  buy: {
+    placed: string | null;
+    expected: string | null;
+    received: string | null;
+    ordered_pcs: number;
+    received_pcs: number;
+    complete: boolean;
+    orders: { po_id: number; number: string; status: string; supplier_name: string; expected_date: string }[];
+  } | null;
   /** All in pieces. */
   ordered: number;
   made: number;
@@ -950,6 +979,15 @@ export interface OrderLine {
    */
   job_start: string | null; job_end: string | null;
   planned_start: string | null; planned_end: string | null;
+  /**
+   * And where those two came from (2026-12-08): the floor's jobs, or the
+   * purchase bought for the line. A traded line raises no job, so before this
+   * it read null in both with no box anywhere to type one into.
+   */
+  date_source?: 'jobs' | 'buy' | 'none';
+  buy_placed?: string | null;
+  buy_expected?: string | null;
+  buy_received?: string | null;
   customer_id: number; customer_name: string; company_name: string | null;
   /** Who booked the order. Null on one whose author has since been removed. */
   created_by_name: string | null;
@@ -1737,7 +1775,10 @@ export interface Invoice {
 export interface FgRow {
   product_id: number; product_name: string; color: string;
   location_id: number | null; location_name: string | null;
-  made: number; dispatched: number; returned: number; adjusted: number; on_hand: number;
+  made: number;
+  /** Bought in and received against a purchase naming this product (2026-12-08). */
+  bought: number;
+  dispatched: number; returned: number; adjusted: number; on_hand: number;
 }
 export interface FgReport {
   rows: FgRow[];

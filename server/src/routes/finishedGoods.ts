@@ -29,6 +29,9 @@ const columns: Column<Row>[] = [
   { header: 'Colour', value: (r) => str(r.color) },
   { header: 'Plant', value: (r) => str(r.location_name ?? 'Plant not recorded') },
   { header: 'Made', value: (r) => num(r.made), type: 'number' },
+  // The download has to match the screen, so the bought-in column rides here
+  // too (2026-12-08) — on a traded product it is the whole of the shelf.
+  { header: 'Bought in', value: (r) => num(r.bought), type: 'number' },
   { header: 'Dispatched', value: (r) => num(r.dispatched), type: 'number' },
   { header: 'Returned', value: (r) => num(r.returned), type: 'number' },
   { header: 'Counted / opening', value: (r) => num(r.adjusted), type: 'number' },

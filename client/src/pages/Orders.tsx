@@ -581,26 +581,54 @@ export default function OrdersPage() {
  * The second line is drawn **only where the date has actually moved**, so an
  * unrevised book reads exactly as it did and stays one line a row.
  */
-export function JobDateCell({ value, planned, overdue }: {
+export function JobDateCell({ value, planned, overdue, source }: {
   value: string | null;
   planned: string | null;
   overdue: boolean;
+  /**
+   * Where the pair came from (2026-12-08). `buy` is a **purchase** bought for
+   * a traded line rather than the floor's own plan, and the two want different
+   * words: a job that moved *was* planned for another day, where a delivery
+   * that came in early or late was *expected* on one. Printing *was* over a
+   * supplier's date would describe a revision nobody made.
+   */
+  source?: 'jobs' | 'buy' | 'none';
 }) {
   if (!value) return <span className="text-slate-300">—</span>;
+  const bought = source === 'buy';
   const revised = !!planned && planned !== value;
   // Signed: a job pulled forward is not a delay, and saying so is worth as
   // much as naming one.
   const slip = revised ? daysBetween(planned, value) : null;
   return (
-    <div className={overdue ? 'font-semibold text-red-600' : 'text-slate-600'}>
+    <div
+      className={overdue ? 'font-semibold text-red-600' : 'text-slate-600'}
+      title={bought && !revised && !planned ? 'Bought in: when the purchase was placed' : undefined}
+    >
       <div className="whitespace-nowrap">{fmtDate(value)}{overdue && ' ⚠'}</div>
-      {revised && (
+      {revised ? (
         <div
           className={`whitespace-nowrap text-xs font-normal ${slip && slip > 0 ? 'text-amber-700' : 'text-slate-400'}`}
-          title={`Originally planned for ${fmtDate(planned)}`}
+          title={bought
+            ? `Expected from the supplier on ${fmtDate(planned)}`
+            : `Originally planned for ${fmtDate(planned)}`}
         >
-          was {fmtDate(planned)}
+          {bought ? 'expected' : 'was'} {fmtDate(planned)}
           {slip ? ` · ${slip > 0 ? '+' : '−'}${Math.abs(slip)}d` : ''}
+        </div>
+      ) : bought && !!planned && (
+        /*
+         * A purchase that has not arrived: value and expectation are the same
+         * day, so there is no slip to print and this says the date is the
+         * supplier's expectation rather than anything recorded. The same
+         * distinction `ORDER_DUE_SOURCE` draws one document up, where a date
+         * off the floor's plan is marked *plan* rather than left to read as a
+         * promise. Drawn only where there **is** an expectation, so the Start
+         * cell — which carries the placing date and no counterpart — says it
+         * on hover instead of growing a second line on every traded row.
+         */
+        <div className="whitespace-nowrap text-xs font-normal text-slate-400" title="Bought in: the date the supplier is expected to deliver">
+          on order
         </div>
       )}
     </div>
@@ -784,10 +812,10 @@ function LinesTable({ lines, pager, filters }: {
                     </td>
                     {/* Per line, not per order: these are the line's own jobs. */}
                     <td className="whitespace-nowrap py-2 pr-3">
-                      <JobDateCell value={l.job_start} planned={l.planned_start} overdue={false} />
+                      <JobDateCell value={l.job_start} planned={l.planned_start} overdue={false} source={l.date_source} />
                     </td>
                     <td className="whitespace-nowrap py-2 pr-3">
-                      <JobDateCell value={l.job_end} planned={l.planned_end} overdue={overdue} />
+                      <JobDateCell value={l.job_end} planned={l.planned_end} overdue={overdue} source={l.date_source} />
                     </td>
                     {/* Who is handling the order (2026-09-24, at the client's
                         word, in place of who booked it) — a property of the

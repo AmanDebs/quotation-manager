@@ -81,6 +81,42 @@ function ship(orderId: number, line: number, qty: number): void {
   ).run(id, line, qty);
 }
 
+/** A real row, since `purchase_orders.supplier_id` is a foreign key. */
+const SUPPLIER = Number(db.prepare(
+  "INSERT INTO suppliers (name) VALUES ('Trade Supplier')"
+).run().lastInsertRowid);
+
+/**
+ * A purchase raised **for** a sales order line — the back-to-back buying a
+ * traded item is (2026-12-08).
+ *
+ * `got` is what has arrived, in the purchase line's own **billing unit**,
+ * which is the unit the Receive dialog counts in and the one
+ * `boughtForLines` has to convert.
+ */
+function buy(
+  orderId: number, line: number, productId: number | null,
+  opts: { pcs?: number; got?: number; expected?: string; placed?: string; arrived?: string; status?: string } = {},
+): number {
+  const pcs = opts.pcs ?? 20000;
+  const poId = Number(db.prepare(
+    `INSERT INTO purchase_orders (number, supplier_id, date, expected_date, status)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(
+    `PO/T/${++seq}`, SUPPLIER, opts.placed ?? '2026-10-05',
+    opts.expected ?? '2026-10-20', opts.status ?? 'sent',
+  ).lastInsertRowid);
+  db.prepare(
+    `INSERT INTO po_items (po_id, product_id, order_id, order_line, description, qty, unit, total_pcs, sort_order)
+     VALUES (?, ?, ?, ?, 'Bought in', ?, 'per 1000', ?, 0)`
+  ).run(poId, productId, orderId, line, pcs / 1000, pcs);
+  if (opts.got != null) {
+    db.prepare('INSERT INTO po_receipts (po_id, po_line, date, qty) VALUES (?, 0, ?, ?)')
+      .run(poId, opts.arrived ?? '2026-10-18', opts.got);
+  }
+  return poId;
+}
+
 /** A check whose single reading is in tolerance or out of it. */
 function pass(jobId: number, value = 0.4): void {
   const checkId = Number(db.prepare(
@@ -211,23 +247,95 @@ describe('what is ready to dispatch', () => {
   });
 
   /*
-   * 2026-10-08, the client: *"leave them out"*. A bought-in line raises no job
-   * and the QC gate skips it, so it is shippable from the day the order is
-   * booked — which made it a permanent resident of a queue that exists to say
-   * what has just become ready. Asserted on a line that *could* otherwise
-   * qualify, so flipping the rule back trips this rather than passing quietly.
+   * **A bought-in line, which raises no job** (2026-12-08). It was excluded
+   * outright on 2026-10-08 at the client's word — *"leave them out"* — on the
+   * reasoning that it is shippable from the day the order is booked and so
+   * never *becomes* ready. The release, which shipped hours later the same
+   * day, is the event it was missing; and the exclusion had meanwhile grown a
+   * trap, since `advanceBlockError` is waived only by a release and the desk
+   * can only release what this function lists.
+   *
+   * The supply of a traded line is therefore procurement's, not the floor's:
+   * what **arrived**, or what was **ordered** where nothing is on order.
    */
-  test('a bought-in line is left out entirely, however much of it was ordered', () => {
+  test('a bought-in line waiting on a purchase is in neither queue', () => {
     const p = makeProduct({ madeHere: false });
     const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    buy(o, 0, p, { pcs: 20000 });                 // placed, nothing arrived
     assert.deepEqual(forOrder(o), []);
   });
 
-  test('and stays out even where somebody has booked output against it', () => {
+  test('and is ready for the desk once that purchase arrives', () => {
     const p = makeProduct({ madeHere: false });
     const o = makeOrder([{ productId: p, pcs: 20000 }]);
-    book(makeJob(o, 0, p, 20000), 12000);
-    assert.deepEqual(forOrder(o), []);
+    buy(o, 0, p, { pcs: 20000, got: 12 });        // 12 per 1000 = 12,000 pieces
+    const [row] = forOrder(o);
+    assert.equal(row.supply_source, 'received');
+    assert.equal(row.made, 12000);
+    assert.equal(row.awaiting, 12000);
+    assert.equal(row.ready, 0, 'not loadable until the desk releases it');
+    release(o, 0);
+    assert.equal(forOrder(o)[0].ready, 12000);
+  });
+
+  /*
+   * The trap-closing fallback, and the one judgement in this change. With no
+   * purchase naming the line there is nothing on order and nothing being
+   * made, so there is nothing to wait for — and reading that silence as *not
+   * ready* is what made such a line unreleasable and therefore undispatchable.
+   */
+  test('a bought-in line with no purchase at all is ready as ordered', () => {
+    const p = makeProduct({ madeHere: false });
+    const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    const [row] = forOrder(o);
+    assert.equal(row.supply_source, 'ordered');
+    assert.equal(row.made, 20000);
+    assert.equal(row.bought_in, true);
+    assert.equal(row.buy, null);
+  });
+
+  /* A traded line's supply is procurement's whatever else is on file: output
+     booked against something this plant does not make is anomalous, and must
+     not be what decides the figure. */
+  test('output booked against a bought-in line does not decide its supply', () => {
+    const p = makeProduct({ madeHere: false });
+    const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    buy(o, 0, p, { pcs: 20000, got: 5 });
+    book(makeJob(o, 0, p, 20000), 18000);
+    const [row] = forOrder(o);
+    assert.equal(row.supply_source, 'received');
+    assert.equal(row.made, 5000, 'what arrived, not what some job claims');
+  });
+
+  /* Capped at what was ordered, like a made line's over-run. */
+  test('a purchase delivering more than was sold is capped at the order', () => {
+    const p = makeProduct({ madeHere: false });
+    const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    buy(o, 0, p, { pcs: 30000, got: 30 });
+    release(o, 0);
+    assert.equal(forOrder(o)[0].ready, 20000);
+  });
+
+  /* A cancelled purchase is a purchase that is not happening, so it neither
+     supplies the line nor keeps it out of the queue on its own account. */
+  test('a cancelled purchase does not supply the line', () => {
+    const p = makeProduct({ madeHere: false });
+    const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    buy(o, 0, p, { pcs: 20000, got: 20, status: 'cancelled' });
+    const [row] = forOrder(o);
+    assert.equal(row.supply_source, 'ordered', 'reads as having nothing on order');
+    assert.equal(row.made, 20000);
+  });
+
+  /* A weight-billed purchase states no piece count, so it dates the line (see
+     procurement.test.ts) and supplies no pieces — a guess here would put a
+     figure into the queue that nothing on file supports. */
+  test('a purchase on a weight basis supplies no pieces', () => {
+    const p = makeProduct({ madeHere: false });
+    const o = makeOrder([{ productId: p, pcs: 20000 }]);
+    const po = buy(o, 0, p, { pcs: 20000, got: 500 });
+    db.prepare("UPDATE po_items SET unit = 'kg', total_pcs = NULL WHERE po_id = ?").run(po);
+    assert.deepEqual(forOrder(o), [], 'nothing it can honestly say has arrived');
   });
 
   /* A custom line names no product, so there is nothing to call bought in —
@@ -577,13 +685,26 @@ describe('the sales desk releasing goods for dispatch', () => {
     assert.equal(row?.approved_qty, 12000);
   });
 
-  /* A bought-in line is not in the queue at all, so it needs no release — and
-     must not be made unshippable by a gate that can never be opened for it. */
-  test('a bought-in line needs no release, being in neither queue', () => {
+  /*
+   * **The trap this change exists to close** (2026-12-08). A traded line was
+   * in neither queue, so the desk could not release it; `advanceBlockError`
+   * is waived only by a release; so a traded line on an order asking for an
+   * advance could not be dispatched by any route. Measured over HTTP before
+   * the fix at 409, with no way out but recording the payment.
+   *
+   * Asserted end to end rather than on the queue alone, because the queue
+   * being right is not the point — the lorry being able to leave is.
+   */
+  test('a bought-in line can be released, which waives the advance gate', () => {
     const p = makeProduct({ madeHere: false });
     const o = makeOrder([{ productId: p, pcs: 20000 }]);
-    book(makeJob(o, 0, p, 20000), 12000);
-    assert.deepEqual(forOrder(o), []);
+    db.prepare("UPDATE orders SET payment_terms = '30% Advance and Balance before Dispatch', grand_total = 50000 WHERE id = ?")
+      .run(o);
+    const trip = [{ order_line: 0, qty: 20000 }];
+    assert.ok(advanceBlockError(o, trip), 'refused while nobody has released it');
+    release(o, 0);
+    assert.equal(advanceBlockError(o, trip), null, 'the desk answered the money question');
+    assert.deepEqual([...releasedLines(o)], [0]);
   });
 });
 

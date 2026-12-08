@@ -1,5 +1,6 @@
 import { db } from '../db/connection.js';
 import { round2 } from './totals.js';
+import { ORDER_BUY_END } from './procurement.js';
 
 /**
  * How much a job has actually made.
@@ -140,10 +141,28 @@ export const ORDER_LINE_DUE = (o: string) => `(
    WHERE oi.order_id = ${o}.id AND oi.is_charge = 0 AND oi.scheduled_date <> ''
 )`;
 
-/** The order's own date where it states one, else a line's, else the floor's. */
+/**
+ * What the plant itself expects to have the order ready by — the later of
+ * what it is **making** and what it is **buying**.
+ *
+ * The buy half landed 2026-12-08: an order of nothing but traded lines had no
+ * job to date it and so no date anywhere, which left it off the dashboard's
+ * *Deliveries due* card and both Reports sheets however firmly the goods were
+ * on order. Later of the two, by `ORDER_JOB_END`'s own reasoning — the
+ * question is when the *order* is done, so the last thing to arrive settles
+ * it, whether it was moulded here or bought in.
+ *
+ * `MAX` over two values either of which may be NULL answers NULL in SQLite
+ * only when **both** are, which is what is wanted: one source knowing is an
+ * answer.
+ */
+export const ORDER_PLAN_END = (o: string) =>
+  `MAX(COALESCE(${ORDER_JOB_END(o)}, ''), COALESCE(${ORDER_BUY_END(o)}, ''))`;
+
+/** The order's own date where it states one, else a line's, else the plant's. */
 export const ORDER_DUE = (o: string) =>
   `COALESCE(NULLIF(${o}.revised_date, ''), NULLIF(${o}.promised_date, ''),
-            ${ORDER_LINE_DUE(o)}, ${ORDER_JOB_END(o)})`;
+            ${ORDER_LINE_DUE(o)}, NULLIF(${ORDER_PLAN_END(o)}, ''))`;
 
 /**
  * Where `ORDER_DUE` found its answer, so a screen can say whether it is
@@ -155,12 +174,18 @@ export const ORDER_DUE_SOURCE = (o: string) => `CASE
   WHEN ${o}.revised_date <> '' OR ${o}.promised_date <> '' THEN 'order'
   WHEN ${ORDER_LINE_DUE(o)} IS NOT NULL THEN 'line'
   WHEN ${ORDER_JOB_END(o)} IS NOT NULL THEN 'jobs'
+  WHEN ${ORDER_BUY_END(o)} IS NOT NULL THEN 'buy'
   ELSE 'none' END`;
 
-/** Whether `ORDER_DUE` fell through to the jobs — a plan, not a promise. */
+/**
+ * Whether `ORDER_DUE` fell through to the **plant's own plan** — what it is
+ * making or what it is buying — rather than to a date somebody promised. The
+ * name is kept for its callers; since 2026-12-08 "jobs" here means either, a
+ * purchase's expected date being exactly as much a plan as a job's.
+ */
 export const ORDER_DUE_FROM_JOBS = (o: string) =>
   `CASE WHEN ${o}.revised_date = '' AND ${o}.promised_date = ''
-             AND ${ORDER_LINE_DUE(o)} IS NULL AND ${ORDER_JOB_END(o)} IS NOT NULL
+             AND ${ORDER_LINE_DUE(o)} IS NULL AND ${ORDER_PLAN_END(o)} <> ''
         THEN 1 ELSE 0 END`;
 
 export interface Progress {
