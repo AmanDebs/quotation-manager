@@ -458,7 +458,7 @@ quotationsRouter.post('/:id/submit', (req: AuthedRequest, res) => {
   if (exemptSubmit) return res.status(409).json({ error: exemptSubmit });
   // Submitting is asking for approval, so the document has to be
   // finished. 422 rather than 409: nothing conflicts, it is incomplete.
-  const incomplete = incompleteError('quotations', id);
+  const incomplete = incompleteError('quotations', id, req.user);
   if (incomplete) return res.status(422).json({ error: incomplete });
   submit('quotations', id, req.user!);
   res.json(getFull(id));
@@ -480,7 +480,7 @@ quotationsRouter.post('/:id/approve', (req: AuthedRequest, res) => {
   // refusing to let a manager reject an unfinished document would trap
   // it in `pending` with no way out.
   const approving = req.body?.approve !== false;
-  const unfinished = approving ? incompleteError('quotations', id) : null;
+  const unfinished = approving ? incompleteError('quotations', id, req.user) : null;
   if (unfinished) return res.status(422).json({ error: unfinished });
   decide('quotations', id, req.user!, req.body?.approve !== false, String(req.body?.note ?? ''));
   res.json(getFull(id));

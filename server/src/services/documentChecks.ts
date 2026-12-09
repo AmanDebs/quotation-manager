@@ -1,6 +1,8 @@
 import { db } from '../db/connection.js';
-import { billedQty } from './totals.js';
+import { billedQty, round2 } from './totals.js';
+import { fmtNum } from './format.js';
 import { qcBlockError } from './qc.js';
+import { preDispatchDue } from './receivables.js';
 import type { DocTable } from './approval.js';
 
 /**
@@ -45,6 +47,15 @@ export interface Finding {
   level: Level;
   /** What is missing, in the words somebody at this desk would use. */
   message: string;
+  /**
+   * A **block one person can clear**: set where a Super Admin may approve the
+   * document past this finding. See `Rule.override` for why that is one named
+   * role rather than anybody who can approve, and `incompleteError` for where
+   * it is honoured. Carried onto the finding so the form can say which of the
+   * two it is looking at — *fill this in* or *get it signed off* — rather than
+   * drawing a refusal the person reading it can actually lift.
+   */
+  override?: true;
 }
 
 export interface CheckedItem {
@@ -92,6 +103,29 @@ const billed = (it: CheckedItem): number | null => billedQty({
 });
 const goods = (items: CheckedItem[]) => items.filter((it) => !it.is_charge);
 const isExport = (d: CheckedDoc) => Number(d.row.is_export) === 1;
+
+/**
+ * The sales order this document bills, or 0 where there is none.
+ *
+ * The walk `dispatchProgress()` uses: the document's own `order_id`, else
+ * backwards through the proforma's `order_id` back-pointer, an order having no
+ * `pi_id` of its own. Two steps rather than one COALESCE because `row` is
+ * `Record<string, unknown>` and a bare `?? null` on it is not an
+ * `SQLInputValue`.
+ *
+ * A function rather than written twice: the `qc` and `ci_advance` rules are
+ * both about the goods and the money *behind* an invoice rather than a field on
+ * it, and two readings of *which order is this* is how the two would come to
+ * ask their questions of different orders.
+ */
+function orderBehind(d: CheckedDoc): number {
+  const own = Number(d.row.order_id) || 0;
+  if (own) return own;
+  if (!d.row.pi_id) return 0;
+  const pi = db.prepare('SELECT order_id FROM proforma_invoices WHERE id = ?')
+    .get(Number(d.row.pi_id)) as { order_id: number | null } | undefined;
+  return Number(pi?.order_id) || 0;
+}
 const isDomestic = (d: CheckedDoc) => text(d.row.tax_type) !== 'none';
 
 /** The document's own word for itself, for messages that name it. */
@@ -112,6 +146,20 @@ const MONEY_DUE: CheckedTable[] = ['proforma_invoices', 'commercial_invoices', '
 interface Rule {
   key: string;
   level: Level;
+  /**
+   * Whether a **Super Admin** may approve the document past this block.
+   *
+   * Only meaningful on a `block`, and only on an **approvable** document: the
+   * override *is* the approval, so a rule marked this way on the sales order
+   * — which has no approval workflow — would be a block with no mechanism to
+   * lift it. There is a test asserting that.
+   *
+   * `super_admin` by name rather than `mayApprove`, which is `approval: full`
+   * and which **Sales holds**: gating an override on that would hand it to the
+   * same employees the rule is there to hold. The precedent is
+   * `deskApprovalError`, `routes/backup.ts` and `routes/permissions.ts`.
+   */
+  override?: true;
   tables: CheckedTable[];
   /** Narrows further — export vs domestic, mostly. */
   when?: (d: CheckedDoc) => boolean;
@@ -257,16 +305,8 @@ const RULES: Rule[] = [
      */
     key: 'qc', level: 'warn', tables: ['commercial_invoices'],
     check: (d) => {
-      // The invoice's own order, or the one its proforma was booked from —
-      // resolved in two steps rather than one COALESCE, because `row` is
-      // `Record<string, unknown>` and a bare `?? null` on it is not an
-      // `SQLInputValue`.
-      let orderId = Number(d.row.order_id) || 0;
-      if (!orderId && d.row.pi_id) {
-        const pi = db.prepare('SELECT order_id FROM proforma_invoices WHERE id = ?')
-          .get(Number(d.row.pi_id)) as { order_id: number | null } | undefined;
-        orderId = Number(pi?.order_id) || 0;
-      }
+      // The invoice's own order, or the one its proforma was booked from.
+      const orderId = orderBehind(d);
       if (!orderId) return null;
       const onOrder = Number(
         (db.prepare('SELECT COUNT(*) AS c FROM order_items WHERE order_id = ?')
@@ -276,6 +316,106 @@ const RULES: Rule[] = [
         .map((_, i) => ({ order_line: i }))
         .filter((l) => l.order_line < onOrder);
       return lines.length ? qcBlockError(orderId, lines, 'invoice') : null;
+    },
+  },
+  {
+    /*
+     * **The advance has to be in before the invoice goes out — unless a Super
+     * Admin signs it off** (2026-12-09, the client: *"I want my employees to
+     * fill advance payment details so make it mandatory before CI is generated
+     * or it must be approved by super admin if advance payment has not been
+     * filled or received"*).
+     *
+     * **The first overridable rule in this table, and the reason that concept
+     * exists.** Every other block refuses everybody equally — which is what
+     * `incompleteError`'s own note means by *"an employee and a manager get the
+     * identical refusal"* — and what was asked for is a block with exactly one
+     * person who can lift it. The override **is** the approval: a Super Admin
+     * submitting or approving the invoice clears this gate, which approves the
+     * document, after which the existing *an approved document always prints*
+     * rule lets it print for everyone. So nothing new is stored and nothing has
+     * to be kept in step: who cleared it and when are already on the row in
+     * `approved_by` / `approved_at`, the optional approval note is there for a
+     * reason, and the act is in the audit trail. Confirmed with the client over
+     * a stored waiver, which would have survived an edit where this does not —
+     * `resetApprovalOnEdit` puts a corrected invoice back in front of them,
+     * which is the behaviour that rule exists for.
+     *
+     * **The commitment is the order's own terms, asked of `preDispatchDue`
+     * rather than restated.** That function owns *what money is due up front*
+     * — the percentage out of the sentence the client writes, or the stored
+     * `advance_due` on an order old enough to carry one — and it is the same
+     * rule that holds a lorry, so the invoice gate and the dispatch gate cannot
+     * come to disagree about one order's advance. What is **not** shared is the
+     * sentence or the way out: `advanceBlockError` ends *before the goods
+     * leave* and is answered by the sales desk's release, where this ends in a
+     * Super Admin and is answered by approval. One figure, two contexts — the
+     * split `qcBlockError` already takes a `context` parameter for. The figure
+     * is formatted through the shared `fmtNum` over `round2`, which is that
+     * gate's own private `fmt` by construction, so the two sentences print one
+     * order's advance identically.
+     *
+     * **Terms that name no percentage ask for nothing, and this refuses
+     * nothing** — a credit term, `100% CAD`, a bare `30-70`, or a blank. That
+     * is the client's own choice among the three readings put to them, and it
+     * is what keeps the rule off business it was never meant to stop: an order
+     * genuinely sold on credit has no advance to fill in. It is also what keeps
+     * it off the imported backlog, 615 of whose 616 orders state no payment
+     * terms at all — while `so_payment_terms` has blocked every sales order
+     * since 2026-09-15, so anything booked in the app states them and is asked.
+     *
+     * **An invoice with no order behind it is not asked**: there are no terms
+     * to read and no advance pool to look in, which is the silence-is-not-
+     * failure rule `has_spec: false` states and the same answer the `qc` rule
+     * above gives to the same question.
+     *
+     * **Received is what the record says**, `advanceBlockError`'s own rule: an
+     * advance really paid but never entered is refused, and the escape is to
+     * record it on the sales order — one dialog, and the reason that card was
+     * built. A gate that passed whenever the record was silent would be no gate
+     * at all, and recording the payment is the thing the client asked their
+     * employees to do.
+     *
+     * The commercial invoice is **export-only since 2026-09-16**, so in
+     * practice `basis` is `advance`: export terms settle the balance *against
+     * shipping documents*, which exist only once the container has gone. The
+     * `full` wording is still written out, because a domestic term typed onto
+     * an export order would otherwise print a sentence claiming the whole order
+     * value was asked for *up front*.
+     */
+    key: 'ci_advance', level: 'block', override: true, tables: ['commercial_invoices'],
+    check: (d) => {
+      const orderId = orderBehind(d);
+      if (!orderId) return null;
+      const a = preDispatchDue(orderId);
+      /*
+       * Nothing was decided, so there is nothing to wait for — and a paise of
+       * rounding is not an unpaid advance.
+       *
+       * Both are **belt-and-braces over the third**, stated rather than left
+       * to be discovered: `preDispatchDue` floors `outstanding` at zero and
+       * rounds it to two places, so `basis === 'none'` implies it is zero and
+       * nothing can land inside the tolerance. They are kept because they are
+       * `advanceBlockError`'s own pair, character for character, and the two
+       * gates reading one order's advance should not *look* like they test
+       * different things — and because the one that would start mattering if
+       * that floor ever moved is the first.
+       */
+      if (a.basis === 'none') return null;
+      if (a.outstanding <= 0.005) return null;
+      const money = (n: number) => `${a.currency} ${fmtNum(round2(n))}`;
+      const headline = a.basis === 'full'
+        ? 'This sales order has not been paid for.'
+        : 'The advance on this sales order has not been received.';
+      const asks = a.basis === 'full'
+        ? `Its payment terms (${a.terms}) settle the balance before dispatch, so the whole ${money(a.due)} is due`
+        : `Its payment terms (${a.terms}) ask for ${money(a.due)} up front`;
+      return `${headline} ${asks}`
+        + (a.received > 0
+          ? ` and ${money(a.received)} has been recorded, so ${money(a.outstanding)} is still outstanding.`
+          : ', and nothing has been recorded against it.')
+        + ' Record the advance on the sales order, or a Super Admin can approve'
+        + ' this invoice as it stands.';
     },
   },
 
@@ -582,7 +722,11 @@ export function evaluate(d: CheckedDoc): Finding[] {
     if (!rule.tables.includes(d.table)) continue;
     if (rule.when && !rule.when(d)) continue;
     const message = rule.check(d);
-    if (message) out.push({ key: rule.key, level: rule.level, message });
+    if (message) {
+      out.push(rule.override
+        ? { key: rule.key, level: rule.level, message, override: true }
+        : { key: rule.key, level: rule.level, message });
+    }
   }
   return out.sort((a, b) => (a.level === b.level ? 0 : a.level === 'block' ? -1 : 1));
 }
@@ -626,9 +770,26 @@ export function checkDocument(table: CheckedTable, id: number): Finding[] {
  * rather than one that throws or writes, so the rule is testable without the
  * HTTP harness this codebase does not have. **Warnings are not refusals**: only
  * a `block` finding stops anything.
+ *
+ * **`user` is who is asking, and all it decides is `override`.** A Super Admin
+ * is not shown an overridable block, which is how *approved by a Super Admin*
+ * is expressed without a second mechanism: the approval routes ask this with
+ * `req.user` in hand, so the one person who may clear such a finding passes
+ * the gate and approving is what records that they did. Omitting the argument
+ * is the strict reading — every block refuses — which is the safe direction and
+ * what a caller with nobody to name should get.
+ *
+ * The role is read by name rather than through `can()`, for the reason
+ * `Rule.override` gives: `approval: full` belongs to Sales as well.
  */
-export function incompleteError(table: CheckedTable, id: number): string | null {
-  const blocking = checkDocument(table, id).filter((f) => f.level === 'block');
+export function incompleteError(
+  table: CheckedTable,
+  id: number,
+  user?: { team_role?: unknown } | null
+): string | null {
+  const superAdmin = String(user?.team_role ?? '') === 'super_admin';
+  const blocking = checkDocument(table, id)
+    .filter((f) => f.level === 'block' && !(superAdmin && f.override));
   if (!blocking.length) return null;
   return `This ${NOUN[table]} is not finished: ${blocking.map((f) => f.message).join(' ')}`;
 }

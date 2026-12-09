@@ -3,7 +3,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, incompleteError, type CheckedDoc, type CheckedItem } from '../src/services/documentChecks.js';
 import { db } from '../src/db/connection.js';
-import { makeCustomer, makeInvoice } from './helpers/factory.js';
+import { makeCustomer, makeInvoice, makeOrder, makePayment, makeProforma } from './helpers/factory.js';
 
 /**
  * Approval now asks two questions — may you, and is the document finished —
@@ -401,6 +401,184 @@ describe('an invoice reports QC rather than waiting for it', () => {
  * fill in. On the quotation only: the proforma and the invoice were not on
  * the screen the instruction was given over.
  */
+/**
+ * The advance has to be in before the invoice goes out, and a Super Admin can
+ * say otherwise (2026-12-09).
+ *
+ * The **first overridable rule** in this table, so the group is as much about
+ * the mechanism as about the money: that an ordinary caller is refused, that a
+ * Super Admin is not, and that the finding says which of the two it is. The
+ * figure itself comes from `preDispatchDue`, which `despatchLimits.test.ts`
+ * already covers — so what is asserted here is the *reach*: which invoices are
+ * asked at all, and who the refusal binds on.
+ *
+ * Most of these assert what is **not** blocked. A money rule that fires
+ * wrongly stops an invoice going out, and on this book the orders it could fire
+ * wrongly on are the ~615 imported ones that state no payment terms.
+ */
+describe('an invoice waits for the advance, and a Super Admin may approve past it', () => {
+  let seq = 0;
+
+  /** An order on the given terms, with one finished invoice billing it. */
+  const billed = (terms: string, total = 10_000, opts: { viaProforma?: boolean } = {}) => {
+    const c = makeCustomer(`Advance ${++seq}`);
+    const orderId = makeOrder({ customerId: c, currency: 'INR', total });
+    db.prepare('UPDATE orders SET payment_terms = ? WHERE id = ?').run(terms, orderId);
+    // Either the invoice names the order itself, or it names only the proforma
+    // and the order is reached through that proforma's own back-pointer — the
+    // two arms of `orderBehind`.
+    const piId = opts.viaProforma ? makeProforma({ customerId: c, currency: 'INR', total, orderId }) : null;
+    const id = makeInvoice({
+      customerId: c, currency: 'INR', total,
+      orderId: opts.viaProforma ? null : orderId,
+      piId,
+      approval: 'not_submitted',
+    });
+    db.prepare(
+      `INSERT INTO invoice_items (invoice_id, description, color, hsn_code, qty, unit, unit_price, amount, sort_order)
+       VALUES (?, 'Preform', 'Natural', '3923', 100, 'unit', ?, ?, 0)`
+    ).run(id, total / 100, total);
+    // Every other field on an export invoice is a block of its own, so the
+    // fixture fills them: each case then fails only in the respect it names.
+    db.prepare(
+      `UPDATE commercial_invoices SET is_export = 1, tax_type = 'none', payment_terms = ?,
+         inco_terms = 'FOB Kolkata Port', method_of_despatch = 'By Sea', lot_no = '90/2025',
+         prepared_by = 'Meisha', shipping_details = 'MV Ever Given', bank_account = 'HDFC 50200012345678',
+         country_of_origin = 'India', port_of_loading = 'Kolkata Port', port_of_discharge = 'Nacala',
+         final_destination = 'Mozambique', arn_ref = 'AD1904250005855'
+       WHERE id = ?`
+    ).run(terms, id);
+    return { customerId: c, orderId, id };
+  };
+
+  const advanceOn = (id: number) => evaluate({
+    table: 'commercial_invoices',
+    row: db.prepare('SELECT * FROM commercial_invoices WHERE id = ?').get(id) as Record<string, unknown>,
+    items: [],
+  }).find((f) => f.key === 'ci_advance');
+
+  const SUPER = { team_role: 'super_admin' };
+  const SALES = { team_role: 'sales' };
+
+  test('terms asking for an advance, and nothing recorded', () => {
+    const { id } = billed('30% Advance and Balance against shipping documents');
+    const f = advanceOn(id);
+    assert.equal(f?.level, 'block');
+    assert.equal(f?.override, true, 'the finding did not mark itself overridable');
+    assert.ok(f?.message.includes('INR 3,000'), f?.message);
+    assert.ok(f?.message.includes('nothing has been recorded'), f?.message);
+  });
+
+  test('a Super Admin is not stopped by it; everybody else is', () => {
+    const { id } = billed('30% Advance and Balance against shipping documents');
+    // The one person who may clear it sees no refusal at all — which is how
+    // "approved by a Super Admin" is expressed, there being no second
+    // mechanism to keep in step.
+    assert.equal(incompleteError('commercial_invoices', id, SUPER), null);
+    // Sales holds `approval: full` and is still refused, which is the whole
+    // point: the override is the role, not the capability.
+    const sales = incompleteError('commercial_invoices', id, SALES);
+    assert.ok(sales?.includes('advance'), sales ?? '(none)');
+    // And a caller with nobody to name gets the strict reading.
+    assert.ok(incompleteError('commercial_invoices', id)?.includes('advance'));
+  });
+
+  test('a part-paid advance is still outstanding, and says by how much', () => {
+    const { customerId, orderId, id } = billed('30% Advance and Balance against shipping documents');
+    makePayment({ customerId, orderId, amount: 1_000, currency: 'INR' });
+    const f = advanceOn(id);
+    assert.ok(f?.message.includes('INR 1,000 has been recorded'), f?.message);
+    assert.ok(f?.message.includes('INR 2,000 is still outstanding'), f?.message);
+  });
+
+  test('the advance in full clears it, for everybody', () => {
+    const { customerId, orderId, id } = billed('30% Advance and Balance against shipping documents');
+    makePayment({ customerId, orderId, amount: 3_000, currency: 'INR' });
+    assert.equal(advanceOn(id), undefined);
+    assert.equal(incompleteError('commercial_invoices', id, SALES), null);
+  });
+
+  test('a payment that rounds up to the advance in full clears it', () => {
+    // `round2` is what makes this pass, not the rule's own tolerance — see the
+    // note on those guards. Asserted because the rounding is real: the figure
+    // the gate compares is rounded on both sides.
+    const { customerId, orderId, id } = billed('30% Advance and Balance against shipping documents');
+    makePayment({ customerId, orderId, amount: 2_999.999, currency: 'INR' });
+    assert.equal(advanceOn(id), undefined);
+  });
+
+  test('terms naming no advance ask for nothing', () => {
+    // The client's own choice among the three readings: an order genuinely
+    // sold on credit, or cash against documents, has no advance to fill in —
+    // and a blank term is the imported backlog, 615 orders of 616.
+    for (const terms of ['30 Days Credit', '100% CAD', '30-70', '', 'Payment before dispatch']) {
+      const { id } = billed(terms);
+      assert.equal(advanceOn(id), undefined, `terms ${JSON.stringify(terms)} were asked for an advance`);
+    }
+  });
+
+  test('an invoice with no order behind it is not asked', () => {
+    const c = makeCustomer(`Advance orphan ${++seq}`);
+    const id = makeInvoice({ customerId: c, currency: 'INR', total: 10_000, approval: 'not_submitted' });
+    assert.equal(advanceOn(id), undefined);
+  });
+
+  test('the order is reached through the proforma when the invoice names only that', () => {
+    const { id } = billed('30% Advance and Balance against shipping documents', 10_000, { viaProforma: true });
+    assert.ok(advanceOn(id)?.message.includes('INR 3,000'));
+  });
+
+  test('an advance banked against the proforma counts, not only one against the order', () => {
+    // `orderAdvance` reads both pools, and the proforma is where this desk
+    // ordinarily banks it — so the gate must see money the order page itself
+    // would report.
+    const { customerId, id } = billed('30% Advance and Balance against shipping documents', 10_000, { viaProforma: true });
+    const piId = Number((db.prepare('SELECT pi_id FROM commercial_invoices WHERE id = ?').get(id) as { pi_id: number }).pi_id);
+    makePayment({ customerId, piId, amount: 3_000, currency: 'INR' });
+    assert.equal(advanceOn(id), undefined);
+  });
+
+  test('a payment in another currency is credited to nothing, so the advance is still due', () => {
+    // `sameCurrency`'s rule, inherited rather than restated: there is no rate
+    // stored anywhere, and counting a dollar as a rupee would clear a gate on
+    // money nothing was credited with.
+    const { customerId, orderId, id } = billed('30% Advance and Balance against shipping documents');
+    makePayment({ customerId, orderId, amount: 3_000, currency: 'USD' });
+    assert.ok(advanceOn(id)?.message.includes('nothing has been recorded'));
+  });
+
+  test('terms settling the balance before dispatch ask for the whole order, in their own words', () => {
+    // Unreachable in practice — the invoice is export-only and export terms
+    // settle against shipping documents — but a domestic term typed onto an
+    // export order must not print a sentence claiming the whole value was
+    // asked for *up front*.
+    const { id } = billed('30% Advance and Balance before Dispatch');
+    const f = advanceOn(id);
+    assert.ok(f?.message.includes('has not been paid for'), f?.message);
+    assert.ok(f?.message.includes('INR 10,000'), f?.message);
+    assert.equal(f?.message.includes('up front'), false, f?.message);
+  });
+
+  test('no other document is asked, and only an approvable one may be overridden', () => {
+    // The advance is the invoice's gate alone: blocking the **proforma** would
+    // be circular, that being the document sent to collect the advance.
+    for (const table of ['quotations', 'proforma_invoices', 'orders', 'credit_notes'] as const) {
+      assert.equal(keys(doc(table)).includes('ci_advance'), false, table);
+    }
+    /*
+     * And the structural rail `Rule.override` names: the override *is* the
+     * approval, so an overridable rule on the sales order — which has no
+     * approval workflow — would be a block with no mechanism to lift it. The
+     * sales order's own strip has no override reading either, so this is the
+     * assertion that keeps a later rule from landing somewhere it cannot be
+     * cleared.
+     */
+    const row = { date: '2026-09-01', grand_total: 1000, spoc: 'Sanjib', payment_terms: '30 days' };
+    const overridable = evaluate({ table: 'orders', row, items: [line()] }).filter((f) => f.override);
+    assert.deepEqual(overridable, [], 'an overridable rule reached a document with no approval to lift it');
+  });
+});
+
 describe('the quotation mandatory fields', () => {
   const blanks: [string, string][] = [
     ['validity_date', 'validity'], ['payment_terms', 'q_payment_terms'], ['delivery_terms', 'delivery'],

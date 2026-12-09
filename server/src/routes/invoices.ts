@@ -837,7 +837,7 @@ invoicesRouter.post('/:id/submit', (req: AuthedRequest, res) => {
   if (!existing || !canAccessCustomer(req, existing.customer_id)) return res.status(404).json({ error: 'Invoice not found' });
   // Submitting is asking for approval, so the document has to be
   // finished. 422 rather than 409: nothing conflicts, it is incomplete.
-  const incomplete = incompleteError('commercial_invoices', id);
+  const incomplete = incompleteError('commercial_invoices', id, req.user);
   if (incomplete) return res.status(422).json({ error: incomplete });
   submit('commercial_invoices', id, req.user!);
   res.json(getFull(id, req));
@@ -851,7 +851,7 @@ invoicesRouter.post('/:id/approve', (req: AuthedRequest, res) => {
   // refusing to let a manager reject an unfinished document would trap
   // it in `pending` with no way out.
   const approving = req.body?.approve !== false;
-  const unfinished = approving ? incompleteError('commercial_invoices', id) : null;
+  const unfinished = approving ? incompleteError('commercial_invoices', id, req.user) : null;
   if (unfinished) return res.status(422).json({ error: unfinished });
   decide('commercial_invoices', id, req.user!, req.body?.approve !== false, String(req.body?.note ?? ''));
   // Approval can be the last thing standing between an already-settled invoice

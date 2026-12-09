@@ -1994,6 +1994,14 @@ export interface DocumentFinding {
   key: string;
   level: 'block' | 'warn';
   message: string;
+  /**
+   * A block **a Super Admin may approve past** — see `Rule.override` in
+   * `services/documentChecks.ts`. Optional so a server not yet redeployed
+   * reads as an ordinary block, which is the strict direction: the gate
+   * refuses, and nothing on screen promises an override the server would not
+   * honour.
+   */
+  override?: boolean;
 }
 
 /* ------------------------------------------------------------------ *

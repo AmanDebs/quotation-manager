@@ -445,7 +445,7 @@ creditNotesRouter.post('/:id/submit', (req: AuthedRequest, res) => {
     { customer_id: number; invoice_id: number } | undefined;
   if (!existing || !canAccessCustomer(req, existing.customer_id)) return res.status(404).json({ error: 'Credit note not found' });
   // 422 rather than 409: nothing conflicts, the document is incomplete.
-  const incomplete = incompleteError('credit_notes', id);
+  const incomplete = incompleteError('credit_notes', id, req.user);
   if (incomplete) return res.status(422).json({ error: incomplete });
   submit('credit_notes', id, req.user!);
   // A manager submitting approves in the same action, and an approved credit
@@ -462,7 +462,7 @@ creditNotesRouter.post('/:id/approve', (req: AuthedRequest, res) => {
   // Only an approval is gated. Rejecting an unfinished one must always be
   // possible, or it is trapped in `pending` with no way out.
   const approving = req.body?.approve !== false;
-  const unfinished = approving ? incompleteError('credit_notes', id) : null;
+  const unfinished = approving ? incompleteError('credit_notes', id, req.user) : null;
   if (unfinished) return res.status(422).json({ error: unfinished });
   decide('credit_notes', id, req.user!, approving, String(req.body?.note ?? ''));
   syncAfter(existing.invoice_id);

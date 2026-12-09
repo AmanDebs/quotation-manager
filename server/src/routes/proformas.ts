@@ -717,7 +717,7 @@ proformasRouter.post('/:id/submit', (req: AuthedRequest, res) => {
   if (exemptSubmit) return res.status(409).json({ error: exemptSubmit });
   // Submitting is asking for approval, so the document has to be
   // finished. 422 rather than 409: nothing conflicts, it is incomplete.
-  const incomplete = incompleteError('proforma_invoices', id);
+  const incomplete = incompleteError('proforma_invoices', id, req.user);
   if (incomplete) return res.status(422).json({ error: incomplete });
   submit('proforma_invoices', id, req.user!);
   res.json(getFull(id));
@@ -739,7 +739,7 @@ proformasRouter.post('/:id/approve', (req: AuthedRequest, res) => {
   // refusing to let a manager reject an unfinished document would trap
   // it in `pending` with no way out.
   const approving = req.body?.approve !== false;
-  const unfinished = approving ? incompleteError('proforma_invoices', id) : null;
+  const unfinished = approving ? incompleteError('proforma_invoices', id, req.user) : null;
   if (unfinished) return res.status(422).json({ error: unfinished });
   decide('proforma_invoices', id, req.user!, req.body?.approve !== false, String(req.body?.note ?? ''));
   res.json(getFull(id));

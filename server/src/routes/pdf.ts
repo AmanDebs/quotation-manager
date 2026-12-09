@@ -241,7 +241,7 @@ pdfRouter.get('/:type/:id/:name?', async (req: AuthedRequest, res) => {
   // its gate is the findings alone (2026-09-15): every order on file prints
   // once its blanks are filled, which the form lists.
   if (entry.table === 'orders') {
-    const unfinished = incompleteError('orders', id);
+    const unfinished = incompleteError('orders', id, req.user);
     if (unfinished) return res.status(422).json({ error: unfinished });
   }
   // The packing list has no approval of its own; the container rule lives on
@@ -275,7 +275,7 @@ pdfRouter.get('/:type/:id/:name?', async (req: AuthedRequest, res) => {
   if (entry.approvable) {
     const appr = db.prepare(`SELECT approval_status FROM ${entry.table} WHERE id = ?`).get(id) as { approval_status: string };
     if (appr.approval_status !== 'approved') {
-      const unfinished = incompleteError(entry.table as DocTable, id);
+      const unfinished = incompleteError(entry.table as DocTable, id, req.user);
       if (unfinished) return res.status(422).json({ error: unfinished });
       /*
        * Not approved but finished: previewable, and watermarked so the draft

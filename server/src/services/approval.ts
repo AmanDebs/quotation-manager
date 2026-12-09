@@ -187,14 +187,14 @@ export function blockUnapprovedConversion(
    * left that could print it: the trap this guard's own comment exists to
    * refuse.
    */
-  if (exemptRow(table, row)) return incompleteError(table, id);
+  if (exemptRow(table, row)) return incompleteError(table, id, req.user);
   if (req.user && mayApprove(req.user)) {
     /*
      * The manager's pass-through is still an approval, so it answers to the
      * completeness gate like any other. Checked *before* `decide`, or the one
      * path that approves as a side effect would be the one way past it.
      */
-    const incomplete = incompleteError(table, id);
+    const incomplete = incompleteError(table, id, req.user);
     if (incomplete) return incomplete;
     if (commit) decide(table, id, req.user, true, '');
     return null;
@@ -225,7 +225,7 @@ export function blockUnapprovedTransition(table: DocTable, id: number, nextStatu
   if (req.user && mayApprove(req.user)) {
     // A manager moving a document forward approves it in the same action — and
     // so has to clear the same completeness gate a submitted one does.
-    const incomplete = incompleteError(table, id);
+    const incomplete = incompleteError(table, id, req.user);
     if (incomplete) return incomplete;
     decide(table, id, req.user, true, '');
     return null;

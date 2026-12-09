@@ -24,6 +24,7 @@ import { isPieceBasis, piecesOrdered } from '../lib/pieces';
 import { useCompanies } from '../components/CompanySelect';
 import HistoryCard from '../components/HistoryCard';
 import { useCustomerBook } from '../lib/useCustomerBook';
+import { splitChecks } from '../lib/checks';
 
 interface Draft {
   number?: string;
@@ -136,6 +137,10 @@ export default function InvoiceFormPage() {
   const isNew = !id;
   // Who is filling this in — see the prepared-by default below.
   const user = useUser();
+  // And whether they are the one person who may print past an outstanding
+  // advance — read by name, not through `can()`, for the reason
+  // `Rule.override` gives on the server: `approval: full` belongs to Sales too.
+  const isSuperAdmin = user?.team_role === 'super_admin';
   // There is no from_proforma any more: the chain runs proforma → order →
   // invoice, and the order is what an invoice is raised from.
   const fromOrder = search.get('from_order');
@@ -517,12 +522,21 @@ export default function InvoiceFormPage() {
     (v) => v.pi_description && v.pi_description !== v.description
   ) ?? [];
 
-  // An approved invoice always prints (the quotation's judgement: finished by
-  // whoever approved it, before the rule existed); an unapproved one waits on
-  // its blanks, and the button says which.
-  const pdfBlocked = !isNew && existing!.approval_status !== 'approved'
-    ? (existing!.checks ?? []).filter((f) => f.level === 'block').map((f) => f.message).join(' ') || undefined
-    : undefined;
+  /*
+   * An approved invoice always prints (the quotation's judgement: finished by
+   * whoever approved it, before the rule existed); an unapproved one waits on
+   * its blanks, and the button says which.
+   *
+   * Asked of `splitChecks` rather than filtering here, because `routes/pdf.ts`
+   * asks `incompleteError` with `req.user`: a Super Admin is served the PDF of
+   * an invoice whose advance is outstanding, and a button reading *Cannot
+   * print yet* over a route that answers 200 is the page refusing on the
+   * server's behalf something the server allows.
+   */
+  const pdfBlocked = isNew ? undefined : splitChecks(existing!.checks, {
+    superAdmin: isSuperAdmin,
+    approved: existing!.approval_status === 'approved',
+  }).blocking.map((f) => f.message).join(' ') || undefined;
 
   return (
     <div className="mx-auto max-w-7xl">

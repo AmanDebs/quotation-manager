@@ -2,9 +2,10 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { ApprovalStatus, DocumentFinding } from '../types';
-import { useCan } from '../App';
+import { useCan, useUser } from '../App';
 import { Button, Textarea, ErrorText } from './ui';
 import { fmtDate } from '../lib/format';
+import { splitChecks } from '../lib/checks';
 
 const styles: Record<ApprovalStatus, { bg: string; label: string }> = {
   not_submitted: { bg: 'bg-slate-100 text-slate-700', label: 'Not submitted for approval' },
@@ -36,6 +37,12 @@ export default function ApprovalStrip({
   const can = useCan();
   // Approve vs Submit for Approval
   const isManager = can('approval','full');
+  /*
+   * Read by name, not through `can()`, and for the reason `Rule.override`
+   * gives on the server: `approval: full` belongs to Sales too, so a check on
+   * that would offer the override to the people it is there to hold.
+   */
+  const isSuperAdmin = useUser()?.team_role === 'super_admin';
   const queryClient = useQueryClient();
   const [rejecting, setRejecting] = useState(false);
   const [rejectNote, setRejectNote] = useState('');
@@ -62,8 +69,20 @@ export default function ApprovalStrip({
    * people to press it twice — so the reasons sit above the button and the
    * button itself goes quiet.
    */
-  const blocking = (checks ?? []).filter((c) => c.level === 'block');
-  const warnings = (checks ?? []).filter((c) => c.level === 'warn');
+  const approved = status === 'approved';
+  // One rule, shared with the PDF button on the form around this — see
+  // `lib/checks.ts` for which findings a Super Admin or an approval lifts.
+  const { blocking, lifted: signOff, warnings } = splitChecks(checks, { superAdmin: isSuperAdmin, approved });
+  /*
+   * Why the button is quiet, in the words of whatever is actually stopping it.
+   * A money block tells somebody to go and fill a form in on another page,
+   * where *finish the document first* would send them looking at this one.
+   */
+  const blockTitle = blocking.length
+    ? blocking.every((c) => c.override)
+      ? 'A Super Admin has to approve this one — see below'
+      : 'Finish the document first — see below'
+    : undefined;
 
   return (
     <div className={`mb-4 rounded-md px-3 py-2 text-sm ${s.bg}`}>
@@ -87,7 +106,7 @@ export default function ApprovalStrip({
             <Button
               onClick={() => submit.mutate()}
               disabled={submit.isPending || blocking.length > 0}
-              title={blocking.length ? 'Finish the document first — see below' : undefined}
+              title={blockTitle}
             >
               {isManager ? 'Approve' : 'Submit for Approval'}
             </Button>
@@ -97,7 +116,7 @@ export default function ApprovalStrip({
               <Button
                 onClick={() => decide.mutate({ approve: true, note: '' })}
                 disabled={decide.isPending || blocking.length > 0}
-                title={blocking.length ? 'Finish the document first — see below' : undefined}
+                title={blockTitle}
               >
                 Approve
               </Button>
@@ -124,6 +143,23 @@ export default function ApprovalStrip({
           <div className="font-medium text-red-800">Not ready to approve</div>
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-red-900/90">
             {blocking.map((c) => <li key={c.key}>{c.message}</li>)}
+          </ul>
+        </div>
+      )}
+      {signOff.length > 0 && (
+        /*
+         * Drawn apart from the warnings because it is neither a warning nor a
+         * refusal — before approval it is what approving this document
+         * decides, and after it, what approving it decided. Everybody else
+         * gets the same finding as a refusal above, with its own sentence
+         * saying who to ask.
+         */
+        <div className="mt-2 rounded-md bg-white/70 px-3 py-2 text-sm ring-1 ring-blue-200">
+          <div className="font-medium text-blue-800">
+            {approved ? 'Approved with this still outstanding:' : 'Approving this overrides:'}
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-blue-900/90">
+            {signOff.map((c) => <li key={c.key}>{c.message}</li>)}
           </ul>
         </div>
       )}
