@@ -129,7 +129,8 @@ function trackerAll(req: AuthedRequest): TrackerRow[] {
   if (search.sql) { where.push(search.sql); params.push(...search.params); }
   const invoices = db.prepare(
     `SELECT i.id, i.number, i.date, i.customer_id, COALESCE(c.name, '') AS customer_name,
-            i.currency, i.is_export, i.grand_total, i.due_date
+            i.currency, i.is_export, i.grand_total, i.due_date,
+            COALESCE(i.prepared_by, '') AS spoc
        FROM commercial_invoices i LEFT JOIN customers c ON c.id = i.customer_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY i.date DESC, i.id DESC`
@@ -155,6 +156,9 @@ paymentsRouter.get('/tracker/export', (req: AuthedRequest, res) => {
   const cols: Column<TrackerRow>[] = [
     { header: 'CI No', value: (r) => r.number },
     { header: 'Customer', value: (r) => r.customer_name },
+    // Beside the customer, where it sits on screen and on the Due sheet — the
+    // download has to hold what the table above it holds.
+    { header: 'SPOC', value: (r) => r.spoc },
     { header: 'Type', value: (r) => (r.is_export ? 'Export' : 'Domestic') },
     { header: 'Currency', value: (r) => r.currency },
     { header: 'CI Amt', value: (r) => r.grand_total, type: 'money' },

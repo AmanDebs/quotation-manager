@@ -451,14 +451,17 @@ export function dueReport(
        FROM commercial_invoices i LEFT JOIN customers c ON c.id = i.customer_id
        ${q.where}
       ORDER BY i.date, i.id`
-  ).all(...(q.params as never[])) as unknown as (InvoiceHead & { spoc: string; pi_number: string })[];
+  ).all(...(q.params as never[])) as unknown as (InvoiceHead & { pi_number: string })[];
   /*
-   * Carried beside the tracker's own rows rather than added to `InvoiceHead`:
-   * `trackerRows` owns what a receivable is, and these two are this sheet's
-   * columns — widening that type would put them on the Receivables tracker
-   * too, which is a different screen nobody asked about.
+   * `pi_number` is carried beside the tracker's own rows rather than added to
+   * `InvoiceHead`: `trackerRows` owns what a receivable is, and the PI
+   * reference is this sheet's column alone.
+   *
+   * **`spoc` used to be here too and now comes through `trackerRows`** — the
+   * Receivables tracker asked for the same column on 2026-12-09, so the reason
+   * to keep it off that type has gone, and one source is one less way for the
+   * two screens to name different people for one invoice.
    */
-  const spocOf = new Map(heads.map((h) => [h.id, String(h.spoc ?? '').trim()]));
   const piOf = new Map(heads.map((h) => [h.id, String(h.pi_number ?? '').trim()]));
   const until = addDaysIso(today, windowDays);
   const all: DueInvoice[] = [];
@@ -484,7 +487,7 @@ export function dueReport(
       customer_id: r.customer_id, customer_name: r.customer_name, currency: r.currency,
       grand_total: r.grand_total,
       collected: r.amount_received, credited: r.credited, balance_due: r.balance_due,
-      spoc: spocOf.get(r.id) ?? '', pi_number: piOf.get(r.id) ?? '',
+      spoc: r.spoc, pi_number: piOf.get(r.id) ?? '',
       eta: latestEta(r.shipments ?? []),
       due_date: r.due_date, due_on_arrival: r.due_on_arrival,
       days_to_due: days,

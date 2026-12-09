@@ -257,6 +257,7 @@ export default function InvoiceTracker() {
               <tr className={TH_CLASS}>
                 <th className="pb-2 pr-3">CI No</th>
                 <th className="pb-2 pr-3">Customer</th>
+                <th className="pb-2 pr-3">SPOC</th>
                 <th className="pb-2 pr-3 text-right">CI Amt</th>
                 <th className="pb-2 pr-3">CI Date</th>
                 {withSea && <th className="pb-2 pr-3">BL / Container</th>}
@@ -279,6 +280,13 @@ export default function InvoiceTracker() {
                   </td>
                   <td className="py-2 pr-3">
                     <Link to={`/customers/${r.customer_id}`} className="text-brand-600 hover:underline">{r.customer_name}</Link>
+                  </td>
+                  {/* A desk name is one word, so it does not wrap; a blank
+                      recedes to an em-dash rather than reading as a fault —
+                      the rule every optional cell in this app follows, and the
+                      imported backlog carries plenty of them. */}
+                  <td className="whitespace-nowrap py-2 pr-3">
+                    {r.spoc || <span className="text-slate-300">—</span>}
                   </td>
                   <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{fmtMoney(r.grand_total, r.currency)}</td>
                   <td className="whitespace-nowrap py-2 pr-3 text-slate-500">{fmtDate(r.date)}</td>

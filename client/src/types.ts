@@ -1629,6 +1629,12 @@ export interface TrackerRow {
   /** `due_date` is the ETA standing in for a date nobody typed. */
   due_on_arrival: boolean;
   status: 'pending' | 'completed';
+  /**
+   * Who chases it — `commercial_invoices.prepared_by`, which reads SPOC on
+   * screen. A fact about the **invoice**, not the customer: one buyer's two
+   * invoices can be two people's to chase.
+   */
+  spoc: string;
   shipments?: TrackerShipment[];
 }
 

@@ -80,6 +80,24 @@ export interface TrackerRow {
   due_on_arrival: boolean;
   status: 'pending' | 'completed';
   /**
+   * Who is answerable for chasing it (2026-12-09, the client with the
+   * Receivables tab in front of them: *"Add spoc name column"*).
+   *
+   * `commercial_invoices.prepared_by`, which reads **SPOC** on screen since
+   * 2026-10-07 — the column, the API and the carry-forward were untouched then
+   * and only the word moved. It is a fact about the **invoice**, not the
+   * customer: one buyer's two invoices can be two people's to chase, which is
+   * why it rides the row rather than being looked up per customer.
+   *
+   * It was carried beside these rows when the Due sheet took its own SPOC
+   * column on 2026-11-16, on the reasoning that widening this type would put
+   * one on the Receivables tracker — *"a different screen nobody asked
+   * about"*. They have asked, so the reason has gone and the side-map with it:
+   * both readers now take it from here, which is one less place for the two to
+   * disagree about who owns an invoice.
+   */
+  spoc: string;
+  /**
    * The trips billed under this invoice. Absent, not empty, for a caller
    * without `dispatch` — decided by the route, since a page mounted on the
    * payment function must not carry the despatch register through a back door.
@@ -186,6 +204,8 @@ export function shipmentsByInvoice(invoiceIds: number[]): Map<number, TrackerShi
 export interface InvoiceHead {
   id: number; number: string; date: string; customer_id: number; customer_name: string;
   currency: string; is_export: number; grand_total: number; due_date: string;
+  /** `commercial_invoices.prepared_by` — the desk this invoice is chased from. */
+  spoc: string;
 }
 
 /**
@@ -202,6 +222,7 @@ export function trackerRows(invoices: InvoiceHead[], withShipments: boolean): Tr
     const row: TrackerRow = {
       id: i.id, number: i.number, date: i.date, customer_id: i.customer_id, customer_name: i.customer_name,
       currency: i.currency, is_export: Number(i.is_export) ? 1 : 0, grand_total: round2(Number(i.grand_total) || 0),
+      spoc: String(i.spoc ?? '').trim(),
       advance_applied: r.advance_applied, amount_received: r.amount_received, credited: r.credited,
       balance_due: r.balance_due,
       ...due,
