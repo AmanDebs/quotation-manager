@@ -22,19 +22,19 @@ let seq = 0;
 const product = (name = `Product ${++seq}`): number =>
   Number((db.prepare('INSERT INTO products (name) VALUES (?) RETURNING id').get(name) as { id: number }).id);
 
-function order(customerId: number, date: string, o: Partial<{ status: string; currency: string; company: number; isExport: number }> = {}): number {
+function order(customerId: number, date: string, o: Partial<{ status: string; currency: string; company: number; isExport: number; port: string }> = {}): number {
   return Number((db.prepare(
-    `INSERT INTO orders (number, date, customer_id, company_id, currency, tax_type, status, is_export)
-     VALUES (?, ?, ?, ?, ?, 'none', ?, ?) RETURNING id`
-  ).get(`SO/P-${++seq}`, date, customerId, o.company ?? 1, o.currency ?? 'USD', o.status ?? 'pending', o.isExport ?? 0) as { id: number }).id);
+    `INSERT INTO orders (number, date, customer_id, company_id, currency, tax_type, status, is_export, port_of_discharge)
+     VALUES (?, ?, ?, ?, ?, 'none', ?, ?, ?) RETURNING id`
+  ).get(`SO/P-${++seq}`, date, customerId, o.company ?? 1, o.currency ?? 'USD', o.status ?? 'pending', o.isExport ?? 0, o.port ?? '') as { id: number }).id);
 }
 
-function pi(customerId: number, date: string, o: Partial<{ status: string; orderId: number | null; validity: string; currency: string; isExport: number }> = {}): number {
+function pi(customerId: number, date: string, o: Partial<{ status: string; orderId: number | null; validity: string; currency: string; isExport: number; dest: string; port: string }> = {}): number {
   return Number((db.prepare(
-    `INSERT INTO proforma_invoices (number, date, customer_id, company_id, currency, order_id, status, validity_date, is_export)
-     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) RETURNING id`
+    `INSERT INTO proforma_invoices (number, date, customer_id, company_id, currency, order_id, status, validity_date, is_export, final_destination, port_of_discharge)
+     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
   ).get(`PI/P-${++seq}`, date, customerId, o.currency ?? 'USD', o.orderId ?? null,
-    o.status ?? 'sent', o.validity ?? '', o.isExport ?? 0) as { id: number }).id);
+    o.status ?? 'sent', o.validity ?? '', o.isExport ?? 0, o.dest ?? '', o.port ?? '') as { id: number }).id);
 }
 
 function quotation(customerId: number, date: string, o: Partial<{ status: string; superseded: number | null; currency: string; isExport: number }> = {}): number {
@@ -59,8 +59,15 @@ function line(
     o.pcs === undefined ? null : o.pcs, o.price ?? 100, o.charge ?? 0);
 }
 
-const history = (productId: number, q: Partial<{ customerId: number; from: string; to: string; docs: BookDoc[] }> = {}) =>
-  priceHistory(ALL, { productId, docs: q.docs ?? DOCS, customerId: q.customerId, from: q.from, to: q.to });
+const history = (productId: number, q: Partial<{ customerId: number; from: string; to: string; docs: BookDoc[]; country: string }> = {}) =>
+  priceHistory(ALL, { productId, docs: q.docs ?? DOCS, customerId: q.customerId, from: q.from, to: q.to, country: q.country });
+
+/** A buyer registered somewhere in particular — the fallback this tests. */
+function customerIn(country: string): number {
+  const id = makeCustomer();
+  db.prepare('UPDATE customers SET country = ? WHERE id = ?').run(country, id);
+  return id;
+}
 
 /** Every comparable point, whatever its currency. */
 const pointsOf = (productId: number, q: Parameters<typeof history>[1] = {}) =>
@@ -311,5 +318,169 @@ describe('one side of the book', () => {
     line('order_items', 'order_id', order(c, '2026-01-01', { isExport: 1 }), p, { price: 10 });
     line('order_items', 'order_id', order(c, '2026-01-02', { isExport: 0 }), p, { price: 20 });
     assert.equal(pointsOf(p).length, 2);
+  });
+});
+
+/**
+ * Where a price was quoted to (2026-12-10, the client: *"I want price history
+ * of a product country wise also"*).
+ *
+ * The rule is `placeOf`'s, shared with the sales book, so most of these are
+ * about the two ways a country column can mislead: reading the buyer's
+ * registered address as a shipping destination, which on this book is wrong
+ * far more often than it is right, and a picker narrowed by its own filter,
+ * which is a choice that cannot be undone.
+ */
+describe('country-wise', () => {
+  /**
+   * The case the whole column rests on. Aglo sells to Africa through
+   * intermediaries registered in India, so the customer's country answers
+   * *who we invoice* and the document's destination answers *where it goes*.
+   */
+  test('a line goes where the document says, not where the buyer is registered', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { isExport: 1, port: 'Nacala, Mozambique' }), p, { price: 10 });
+    const [pt] = pointsOf(p);
+    assert.equal(pt.country, 'Nacala, Mozambique');
+    assert.equal(pt.country_from, 'destination');
+  });
+
+  /** Stated, never parsed: the cell is what the desk typed, comma and all. */
+  test('a destination is not reduced to a country name', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala, Mozambique' }), p, { price: 10 });
+    assert.deepEqual(history(p).countries, ['Nacala, Mozambique']);
+  });
+
+  test('a proforma prefers its final destination to its port of discharge', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('pi_items', 'pi_id', pi(c, '2026-01-01', { dest: 'Kampala', port: 'Mombasa' }), p, { price: 10 });
+    assert.equal(pointsOf(p)[0].country, 'Kampala');
+  });
+
+  test('a proforma stating only a port of discharge is placed by it', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('pi_items', 'pi_id', pi(c, '2026-01-01', { port: 'Mombasa' }), p, { price: 10 });
+    assert.equal(pointsOf(p)[0].country, 'Mombasa');
+  });
+
+  /**
+   * A quotation has neither column on its table, so every quotation is placed
+   * by its buyer — which is the whole of a quotation-only history, and why
+   * `country_from` has to ride the row rather than being implied.
+   */
+  test('a quotation is always placed by its customer, and says so', () => {
+    const c = customerIn('Kenya');
+    const p = product();
+    line('quotation_items', 'quotation_id', quotation(c, '2026-01-01'), p, { price: 10 });
+    const [pt] = pointsOf(p);
+    assert.equal(pt.country, 'Kenya');
+    assert.equal(pt.country_from, 'customer');
+  });
+
+  /** Unplaced is a state, not a reason to drop the price. */
+  test('a line the record cannot place is still listed, and marked', () => {
+    const c = customerIn('');
+    const p = product();
+    line('quotation_items', 'quotation_id', quotation(c, '2026-01-01'), p, { price: 10 });
+    const [pt] = pointsOf(p);
+    assert.equal(pt.country, '');
+    assert.equal(pt.country_from, '');
+    // *Not stated* is not a country, so the picker does not offer it.
+    assert.deepEqual(history(p).countries, []);
+  });
+
+  test('the filter narrows to one destination, and the parts partition the whole', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala' }), p, { price: 10 });
+    line('order_items', 'order_id', order(c, '2026-01-02', { port: 'Mombasa' }), p, { price: 20 });
+    line('order_items', 'order_id', order(c, '2026-01-03', { port: 'Nacala' }), p, { price: 30 });
+    assert.equal(pointsOf(p).length, 3);
+    assert.deepEqual(pointsOf(p, { country: 'Nacala' }).map((x) => x.unit_price), [10, 30]);
+    assert.deepEqual(pointsOf(p, { country: 'Mombasa' }).map((x) => x.unit_price), [20]);
+  });
+
+  /**
+   * The facet rule: a list narrowed by itself offers only what is already
+   * picked, and the choice can never be undone.
+   */
+  test('the picker ignores its own filter and still names every country', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala' }), p, { price: 10 });
+    line('order_items', 'order_id', order(c, '2026-01-02', { port: 'Mombasa' }), p, { price: 20 });
+    assert.deepEqual(history(p, { country: 'Nacala' }).countries, ['Mombasa', 'Nacala']);
+  });
+
+  /**
+   * A weight-billed line never reaches a series, so a list collected inside
+   * that branch would lose its destination — and a product sold by the kilo
+   * to one country alone would offer no country at all.
+   */
+  test('a weight-billed line contributes its country to the picker', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Mombasa' }), p, { price: 128.4, unit: 'kg' });
+    const out = history(p);
+    assert.equal(out.series.length, 0);
+    assert.deepEqual(out.countries, ['Mombasa']);
+    assert.equal(out.incomparable[0].country, 'Mombasa');
+  });
+
+  /** And it is narrowed by the filter like any other row. */
+  test('the filter reaches the weight-billed list too', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala' }), p, { price: 128.4, unit: 'kg' });
+    line('order_items', 'order_id', order(c, '2026-01-02', { port: 'Mombasa' }), p, { price: 99, unit: 'kg' });
+    assert.deepEqual(history(p, { country: 'Nacala' }).incomparable.map((x) => x.unit_price), [128.4]);
+  });
+
+  /** A country nobody priced to is an empty chart, never the whole book. */
+  test('a country with no points answers with none', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala' }), p, { price: 10 });
+    assert.equal(pointsOf(p, { country: 'Lagos' }).length, 0);
+  });
+
+  test('country and customer narrow together, as an and', () => {
+    const a = customerIn('India');
+    const b = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(a, '2026-01-01', { port: 'Nacala' }), p, { price: 10 });
+    line('order_items', 'order_id', order(b, '2026-01-02', { port: 'Nacala' }), p, { price: 20 });
+    assert.deepEqual(pointsOf(p, { country: 'Nacala', customerId: b }).map((x) => x.unit_price), [20]);
+  });
+
+  /** Silence is every country — what every caller that predates this gets. */
+  test('absent narrows nothing', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Nacala' }), p, { price: 10 });
+    line('order_items', 'order_id', order(c, '2026-01-02', { port: 'Mombasa' }), p, { price: 20 });
+    assert.equal(pointsOf(p).length, 2);
+  });
+
+  /**
+   * The summary figures are the filtered set's own — *first → latest in
+   * Mozambique*, not the whole book's first with Mozambique's rows under it.
+   */
+  test('the series figures describe the country that was picked', () => {
+    const c = customerIn('India');
+    const p = product();
+    line('order_items', 'order_id', order(c, '2026-01-01', { port: 'Mombasa' }), p, { price: 99 });
+    line('order_items', 'order_id', order(c, '2026-01-02', { port: 'Nacala' }), p, { price: 10 });
+    line('order_items', 'order_id', order(c, '2026-01-03', { port: 'Nacala' }), p, { price: 30 });
+    const [s] = history(p, { country: 'Nacala' }).series;
+    assert.equal(s.first, 10);
+    assert.equal(s.last, 30);
+    assert.equal(s.min, 10);
+    assert.equal(s.max, 30);
   });
 });

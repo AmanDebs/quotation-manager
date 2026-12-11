@@ -2088,6 +2088,10 @@ export interface PricePoint {
   live: boolean;
   currency: string;
   color: string;
+  /** Where these goods are going — the destination, else the buyer's country. */
+  country: string;
+  /** Which of the two answered, so one is never read as the other. */
+  country_from: 'destination' | 'customer' | '';
   qty: number | null;
   pieces: number | null;
   unit: string;
@@ -2113,6 +2117,8 @@ export interface PriceHistory {
   series: PriceSeries[];
   /** Lines on a basis with no piece count — listed, never converted. */
   incomparable: PricePoint[];
+  /** Every destination this product has been priced to, for the picker. */
+  countries: string[];
   included: BookDoc[];
 }
 

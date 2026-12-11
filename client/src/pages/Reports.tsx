@@ -150,10 +150,11 @@ export default function ReportsPage() {
   // Customer or country, on the Sales book alone. In the URL like every
   // other filter here, so a grouping is a link somebody can send.
   const [by, setBy] = useUrlFilter('by');
-  // The price history's own three, in the URL like the rest, so a
-  // product's trend for one buyer is a link somebody can send.
+  // The price history's own four, in the URL like the rest, so a product's
+  // trend for one buyer — or for one country — is a link somebody can send.
   const [product, setProduct] = useUrlFilter('product');
   const [customerId, setCustomerId] = useUrlFilter('customer_id');
+  const [country, setCountry] = useUrlFilter('country');
   /* The production sheet: which window and line, and how it is folded. The
      shape lives in the URL like every filter here, so a sheet can be
      bookmarked and sent. */
@@ -220,6 +221,7 @@ export default function ReportsPage() {
   if (view === 'price-history') {
     if (product) params.set('product', product);
     if (customerId) params.set('customer_id', customerId);
+    if (country) params.set('country', country);
     // The window the boxes are showing, whether or not it was typed —
     // a default the form draws has to be the one the server answers.
     params.set('from', from || twoYears.from);
@@ -256,6 +258,17 @@ export default function ReportsPage() {
    */
   const bookData = view === 'book' ? (data as BookReport | undefined) : undefined;
   const priceData = view === 'price-history' ? (data as PriceHistory | undefined) : undefined;
+  /*
+   * The picker's list: what the server found, plus whatever is picked if it
+   * is not among them — which happens the moment somebody changes product
+   * with a country still set. Dropping it instead would leave the select
+   * showing *Every country* over an empty chart, which reads as a product
+   * that has never been priced.
+   */
+  const countryOptions = (() => {
+    const list = priceData?.countries ?? (country ? [country] : []);
+    return country && !list.includes(country) ? [country, ...list] : list;
+  })();
   /*
    * Production carries **no money at all**, so it has neither a currency to
    * block by nor a SPOC to narrow by — a shift belongs to a line, not to a
@@ -361,6 +374,21 @@ export default function ReportsPage() {
             <Select className="w-52" value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
               <option value="">Every customer</option>
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </Select>
+            {/*
+              Built from the destinations this product has actually been
+              priced to — there is no country master to pick from, these being
+              whatever the desk typed on the document, so a fixed list would
+              offer values that can only ever return nothing. The server
+              measures it with this filter left out, which is what lets a
+              choice be undone; a value no longer among them is kept and said
+              so, or the chart would empty with nothing on screen to explain it.
+            */}
+            <Select className="w-52" value={country} onChange={(e) => setCountry(e.target.value)}>
+              <option value="">Every country</option>
+              {countryOptions.map((c) => (
+                <option key={c} value={c}>{c}{priceData && !priceData.countries.includes(c) ? ' — none here' : ''}</option>
+              ))}
             </Select>
             <Input type="date" className="w-40" value={from || twoYears.from} onChange={(e) => setFrom(e.target.value === twoYears.from ? '' : e.target.value)} />
             <Input type="date" className="w-40" value={to || twoYears.to} onChange={(e) => setTo(e.target.value === twoYears.to ? '' : e.target.value)} />
@@ -1278,6 +1306,28 @@ function PriceDot(props: { cx?: number; cy?: number; payload?: PricePoint }) {
 }
 
 /**
+ * Where a point's goods are going, drawn exactly as the sales book draws it —
+ * one rule and one look, so *(customer)* means the same thing on both sheets.
+ *
+ * The marker is what keeps this honest on a book of quotations: a quotation
+ * states no destination at all, so every one of its points is placed by the
+ * buyer's registered country, and a bare country name there would read as a
+ * shipment to somewhere it may never go.
+ */
+function PriceCountry({ p }: { p: PricePoint }) {
+  return (
+    <span title={p.country_from === 'destination'
+      ? 'The destination this document states'
+      : p.country_from === 'customer'
+        ? "The customer's own country — this document states no destination"
+        : 'Neither a destination nor a country is recorded'}>
+      {p.country || <span className="text-amber-700">Not stated</span>}
+      {p.country_from === 'customer' && <span className="ml-1 text-slate-400">(customer)</span>}
+    </span>
+  );
+}
+
+/**
  * What one product has been priced at, over time (2026-10-17, the user:
  * *"show me trends of rate per unit of product x sold to customer A in last 2
  * years along with date"*).
@@ -1337,6 +1387,7 @@ function PriceChart({ report, currencies, listUrl }: {
                 <th className="pb-2 pr-3">Date</th>
                 <th className="pb-2 pr-3">Document</th>
                 <th className="pb-2 pr-3">Customer</th>
+                <th className="pb-2 pr-3">Country</th>
                 <th className="pb-2 pr-3 text-right">Qty</th>
                 <th className="pb-2 text-right">Rate</th>
               </tr>
@@ -1350,6 +1401,7 @@ function PriceChart({ report, currencies, listUrl }: {
                     <span className="ml-1 text-slate-400">{PRICE_DOC_LABEL[p.doc]}</span>
                   </td>
                   <td className="py-2 pr-3">{p.customer_name}</td>
+                  <td className="py-2 pr-3"><PriceCountry p={p} /></td>
                   <td className="py-2 pr-3 text-right tabular-nums">{p.qty == null ? '—' : fmtQty(p.qty)} <span className="text-slate-400">{p.unit}</span></td>
                   <td className="py-2 text-right tabular-nums whitespace-nowrap">
                     {fmtRate(p.unit_price, p.currency)} <span className="text-slate-400">{rateBasis(p.unit)}</span>
@@ -1476,6 +1528,7 @@ function PriceSeriesCards({ series, included, named, listUrl }: {
               <th className="pb-2 pr-3">Date</th>
               <th className="pb-2 pr-3">Document</th>
               <th className="pb-2 pr-3">Customer</th>
+              <th className="pb-2 pr-3">Country</th>
               <th className="pb-2 pr-3">Colour</th>
               <th className="pb-2 pr-3 text-right">Qty</th>
               <th className="pb-2 pr-3 text-right">Rate as quoted</th>
@@ -1495,6 +1548,7 @@ function PriceSeriesCards({ series, included, named, listUrl }: {
                 <td className="py-2 pr-3">
                   <Link to={listUrl(`/customers/${p.customer_id}`)} className="hover:underline">{p.customer_name}</Link>
                 </td>
+                <td className="py-2 pr-3"><PriceCountry p={p} /></td>
                 <td className="py-2 pr-3">{p.color || <span className="text-slate-300">—</span>}</td>
                 <td className="py-2 pr-3 text-right tabular-nums whitespace-nowrap">
                   {p.pieces == null ? <span className="text-slate-300">—</span> : <>{fmtQty(p.pieces)} <span className="text-slate-400">pcs</span></>}
@@ -1533,7 +1587,10 @@ function PriceTooltip({ active, payload, currency }: {
     <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-lg">
       <div className="font-semibold text-slate-900">{fmtMoney(p.per1000 ?? 0, currency ?? p.currency)} <span className="font-normal text-slate-400">per 1000 pcs</span></div>
       <div className="mt-1 text-slate-600">{PRICE_DOC_LABEL[p.doc]} {p.number} · {fmtDate(p.date)}</div>
-      <div className="text-slate-600">{p.customer_name}</div>
+      <div className="text-slate-600">
+        {p.customer_name}
+        {p.country && <> · {p.country}{p.country_from === 'customer' && <span className="text-slate-400"> (customer)</span>}</>}
+      </div>
       <div className="mt-1 text-slate-500">
         {fmtRate(p.unit_price, currency ?? p.currency)} {rateBasis(p.unit)}
         {p.pieces != null && <> · {fmtQty(p.pieces)} pcs</>}

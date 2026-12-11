@@ -1,6 +1,7 @@
 import { db } from '../db/connection.js';
 import { piecesPerBillingUnit } from './totals.js';
 import { statusSqlFor } from './proformaStatus.js';
+import { placeOf, destSql } from './place.js';
 import type { ReportFilter, BookDoc } from './reports.js';
 
 /**
@@ -33,6 +34,16 @@ import type { ReportFilter, BookDoc } from './reports.js';
  *
  * **Per currency, never across.** `receivables.ts`'s rule: one series per
  * currency, and no figure spans two.
+ *
+ * **And country-wise** (2026-12-10, the client: *"I want price history of a
+ * product country wise also"*). Where a line is going is `placeOf`'s answer,
+ * shared with the sales book rather than written again — the destination the
+ * document states, else the buyer's registered country, with `country_from`
+ * saying which, since on this book the two are regularly different places.
+ * It is a **filter and a column**, not a series per country: the chart's one
+ * line already carries the document kind in its dots, and a second dimension
+ * on the same axis would fight it — the reasoning this file already records
+ * about colouring by customer.
  */
 
 export type { BookDoc };
@@ -50,6 +61,13 @@ export interface PricePoint {
   live: boolean;
   currency: string;
   color: string;
+  /**
+   * Where these goods are going — `placeOf`'s rule, shared with the sales
+   * book so the two sheets cannot place one line under two headings.
+   */
+  country: string;
+  /** Which fact answered: the document's destination, or the buyer's country. */
+  country_from: 'destination' | 'customer' | '';
   /** The billing quantity, in the line's own basis. */
   qty: number | null;
   /** Pieces, where the basis gives any — `piecesOrdered`'s rule. */
@@ -84,6 +102,15 @@ export interface PriceHistory {
    * converted, and rather than dropped.
    */
   incomparable: PricePoint[];
+  /**
+   * Every destination this product has been priced to, for the picker.
+   *
+   * Measured over the whole answer **with the country filter left out** —
+   * the facet rule, since a list narrowed by itself would offer only what is
+   * already picked and the choice could never be undone. Blanks are left out:
+   * *not stated* is not a country, and those lines still say so in the column.
+   */
+  countries: string[];
   /** The document kinds this caller may read — absent, not empty. */
   included: BookDoc[];
 }
@@ -92,6 +119,15 @@ export interface PriceQuery {
   productId: number;
   /** 0 or absent means every customer — the spread across the book. */
   customerId?: number;
+  /**
+   * One destination, as `placeOf` states it. Blank means every country.
+   *
+   * Matched in TypeScript rather than as a WHERE clause, because the country
+   * is **derived** — a SQL version would be a second copy of `placeOf`, which
+   * is the one thing extracting it was meant to prevent. The row set is one
+   * product's own history, so reading it whole is honest here.
+   */
+  country?: string;
   from?: string;
   to?: string;
   docs: BookDoc[];
@@ -100,6 +136,7 @@ export interface PriceQuery {
 interface Row {
   doc: BookDoc; doc_id: number; number: string; date: string;
   customer_id: number; customer_name: string; status: string; live: number;
+  customer_country: string; destination: string;
   currency: string; color: string; unit: string;
   qty: number | null; total_pcs: number | null;
   unit_price: number; amount: number;
@@ -123,6 +160,7 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
   const head = (doc: BookDoc, alias: string, status: string, live: string) => `
     SELECT '${doc}' AS doc, ${alias}.id AS doc_id, ${alias}.number AS number, ${alias}.date AS date,
            ${alias}.customer_id AS customer_id, COALESCE(c.name, '') AS customer_name,
+           COALESCE(c.country, '') AS customer_country, ${destSql(doc, alias)} AS destination,
            ${status} AS status, ${live} AS live, ${alias}.currency AS currency,
            COALESCE(it.color, '') AS color, COALESCE(it.unit, '') AS unit,
            it.qty AS qty, it.total_pcs AS total_pcs,
@@ -197,6 +235,7 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
     product_name: product?.name ?? '',
     series: [],
     incomparable: [],
+    countries: [],
     included: q.docs,
   };
   if (!product || !q.docs.length) return empty;
@@ -226,9 +265,12 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
 
   const byCurrency = new Map<string, PricePoint[]>();
   const incomparable: PricePoint[] = [];
+  const seen = new Set<string>();
+  const want = String(q.country ?? '').trim();
 
   for (const r of rows) {
     const point: PricePoint = {
+      ...placeOf(r),
       doc: r.doc,
       doc_id: Number(r.doc_id),
       number: String(r.number ?? ''),
@@ -246,6 +288,11 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
       per1000: per1000(Number(r.unit_price) || 0, String(r.unit ?? '')),
       amount: Number(r.amount) || 0,
     };
+    // Recorded **before** the filter, so the picker goes on offering every
+    // country and a choice can be undone — and so a weight-billed line, which
+    // never reaches a series, still contributes its destination.
+    seen.add(point.country);
+    if (want && point.country !== want) continue;
     if (point.per1000 == null) { incomparable.push(point); continue; }
     const list = byCurrency.get(point.currency);
     if (list) list.push(point); else byCurrency.set(point.currency, [point]);
@@ -268,5 +315,7 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
     })
     .sort((a, b) => a.currency.localeCompare(b.currency));
 
-  return { ...empty, series, incomparable };
+  const countries = [...seen].filter(Boolean).sort((a, b) => a.localeCompare(b));
+
+  return { ...empty, series, incomparable, countries };
 }

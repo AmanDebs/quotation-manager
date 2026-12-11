@@ -5,6 +5,7 @@ import { monthsBetween, addDaysIso } from './months.js';
 import { STATUS_SQL, statusSqlFor } from './proformaStatus.js';
 import { trackerRows, latestEta, type InvoiceHead, type TrackerRow } from './invoiceTracker.js';
 import type { ColumnFilterSet, Facet, FilterKind } from './columnFilters.js';
+import { placeOf, destSql } from './place.js';
 
 /**
  * The Reports page: four of the desk's own pivot sheets, derived on read
@@ -618,31 +619,6 @@ export interface BookReport {
   unplaced: number;
 }
 
-/**
- * Where a line is going, in the document's own words.
- *
- * The client chose the **destination**, falling back to the customer's
- * country — and the reason is one this file's neighbours already record: Aglo
- * sells to Africa through Dubai and Mauritius intermediaries who are
- * registered in India, so the customer's country answers *who we invoice*
- * rather than *where the goods go*. It is also the practical answer, the
- * customer import having carried no country column at all, which leaves that
- * field at its `'India'` default for most of the book.
- *
- * **Stated, never parsed.** A destination of *Nacala, Mozambique* groups under
- * exactly that rather than being reduced to a country name — picking a word
- * out of a port is the guess `incoBasis` records the cost of, and the desk can
- * see and correct what it typed. A quotation carries no destination field at
- * all, so it is always placed by its customer.
- */
-function placeOf(r: { destination: string; customer_country: string }): Pick<BookLine, 'country' | 'country_from'> {
-  const dest = String(r.destination ?? '').trim();
-  if (dest) return { country: dest, country_from: 'destination' };
-  const home = String(r.customer_country ?? '').trim();
-  if (home) return { country: home, country_from: 'customer' };
-  return { country: '', country_from: '' };
-}
-
 interface BookRow {
   doc: BookDoc; doc_id: number; number: string; date: string;
   customer_id: number; customer_name: string; customer_country: string;
@@ -689,7 +665,7 @@ function bookParts(docs: BookDoc[], f: ReportFilter): { sql: string[]; params: u
            it.sort_order AS sort_order, it.id AS line_id`;
 
   if (docs.includes('order')) {
-    sql.push(`${head('order', 'o', "COALESCE(NULLIF(o.port_of_discharge, ''), '')")}
+    sql.push(`${head('order', 'o', destSql('order', 'o'))}
       FROM order_items it
       JOIN orders o ON o.id = it.order_id
       JOIN customers c ON c.id = o.customer_id
@@ -700,7 +676,7 @@ function bookParts(docs: BookDoc[], f: ReportFilter): { sql: string[]; params: u
   if (docs.includes('proforma')) {
     // Open means **not booked**: `order_id` is the back-pointer booking sets,
     // and it is what freezes the proforma everywhere else in the app.
-    sql.push(`${head('proforma', 'pi', "COALESCE(NULLIF(pi.final_destination, ''), NULLIF(pi.port_of_discharge, ''), '')")}
+    sql.push(`${head('proforma', 'pi', destSql('proforma', 'pi'))}
       FROM pi_items it
       JOIN proforma_invoices pi ON pi.id = it.pi_id
       JOIN customers c ON c.id = pi.customer_id
@@ -715,7 +691,7 @@ function bookParts(docs: BookDoc[], f: ReportFilter): { sql: string[]; params: u
     // `quotationLockedBy` uses — not the `accepted` status that conversion
     // happens to set, since deleting that proforma opens the quotation again.
     // A superseded revision is last round's answer and is never its own line.
-    sql.push(`${head('quotation', 'q', "''")}
+    sql.push(`${head('quotation', 'q', destSql('quotation', 'q'))}
       FROM quotation_items it
       JOIN quotations q ON q.id = it.quotation_id
       JOIN customers c ON c.id = q.customer_id

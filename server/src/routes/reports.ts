@@ -371,6 +371,7 @@ function history(req: AuthedRequest): PriceHistory | null {
   return priceHistory(filter(req, 'c.id'), {
     productId: Number(req.query.product) || 0,
     customerId: Number(req.query.customer_id) || 0,
+    country: str('country'),
     from: str('from'),
     to: str('to'),
     docs,
@@ -415,6 +416,10 @@ reportsRouter.get('/price-history/export', (req: AuthedRequest, res) => {
     { header: 'Number', value: (r) => String(r.number ?? '') },
     { header: 'Status', value: (r) => String(r.status ?? '') },
     { header: 'Customer', value: (r) => String(r.customer_name ?? '') },
+    { header: 'Country / destination', value: (r) => String(r.country ?? '') },
+    // Where that came from, so a row placed by the buyer's registered country
+    // is not read as a shipping destination — the sales book's own column.
+    { header: 'Placed by', value: (r) => String(r.country_from ?? '') },
     { header: 'Product', value: (r) => String(r.product ?? '') },
     { header: 'Colour', value: (r) => String(r.color ?? '') },
     { header: 'Qty', value: (r) => (r.qty == null ? '' : Number(r.qty)), type: 'number' },
