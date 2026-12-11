@@ -272,7 +272,14 @@ addColumnIfMissing('orders', 'port_of_discharge', "TEXT NOT NULL DEFAULT ''");
 // The sea leg of a despatch, and whether the documents have reached the buyer.
 // Additive and blank on the way in, so every trip already recorded reads
 // exactly as it did — a domestic lorry simply never fills them.
-for (const c of ['bl_no', 'container_no', 'etd', 'eta', 'docs_status', 'docs_method', 'docs_date']) {
+// `carrier` and `tracking_url` joined them on 2026-12-11 and follow the same
+// rule: blank on every trip on file, so nothing already recorded reads
+// differently — a shipment simply shows no tracking link until somebody names
+// the line.
+for (const c of [
+  'bl_no', 'container_no', 'etd', 'eta', 'docs_status', 'docs_method', 'docs_date',
+  'carrier', 'tracking_url',
+]) {
   addColumnIfMissing('despatches', c, "TEXT NOT NULL DEFAULT ''");
 }
 

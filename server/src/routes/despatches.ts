@@ -10,6 +10,7 @@ import { searchClause } from '../services/search.js';
 import { nextNumber } from '../services/numbering.js';
 import { SEA_LEG, DOCS_OUTSTANDING_D } from '../services/despatch.js';
 import { readyLines } from '../services/dispatchReady.js';
+import { CARRIERS, carrierByCode } from '../services/carriers.js';
 import { batchesOnDespatch, setDespatchBatches, despatchBatchError } from '../services/batch.js';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import {
@@ -374,6 +375,41 @@ despatchesRouter.get('/', (req: AuthedRequest, res) => {
  * without its own guard is how a whole list escapes through a route nobody
  * thinks of as part of the module — the trap `routes/pdf.ts` records.
  */
+/**
+ * The shipping lines the app knows, so the two forms that write one build
+ * their picker and their suggestion from **the server's own vocabulary**
+ * rather than a copy — the rule `/auth/me` and the permissions matrix follow.
+ * A second list on the client is how the picker comes to offer a code the
+ * link builder does not know.
+ *
+ * Declared above `/:id`, or Express reads *carriers* as a despatch id.
+ */
+/**
+ * **Stored as it is given, never refused.** A line the list does not hold is
+ * kept — the `unitOptions` rule, so a trip already naming one goes on naming
+ * it after the list changes, and a forwarder nobody has added can still be
+ * written down. It simply prints without a link until `tracking_url` gives it
+ * one. A known code is normalised so the link builder finds it.
+ */
+const carrierCode = (v: unknown): string => {
+  const raw = String(v ?? '').trim();
+  return carrierByCode(raw)?.code ?? raw;
+};
+
+/**
+ * Only an http(s) link is kept. Anything else is a control that goes nowhere,
+ * and a `javascript:` href is worse than that — so it is dropped rather than
+ * stored and drawn.
+ */
+const trackingUrl = (v: unknown): string => {
+  const raw = String(v ?? '').trim();
+  return /^https?:\/\//i.test(raw) ? raw : '';
+};
+
+despatchesRouter.get('/carriers', (_req: AuthedRequest, res) => {
+  res.json(CARRIERS.map(({ code, name, prefixes }) => ({ code, name, prefixes })));
+});
+
 despatchesRouter.get('/ready', requirePermission('dispatch', 'full'), (req: AuthedRequest, res) => {
   res.json(readyLines(req));
 });
@@ -514,8 +550,9 @@ despatchesRouter.post('/', (req: AuthedRequest, res) => {
     const info = db.prepare(
       `INSERT INTO despatches (order_id, location_id, date, destination, transporter_id, cn_no, vehicle_no,
          tentative_delivery, freight_terms, invoice_id, notes,
-         bl_no, container_no, etd, eta, docs_status, docs_method, docs_date, challan_no, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         bl_no, container_no, etd, eta, docs_status, docs_method, docs_date, carrier, tracking_url,
+         challan_no, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       order.id, numOrNull(body.location_id), String(body.date), String(body.destination ?? ''),
       numOrNull(body.transporter_id), String(body.cn_no ?? ''), String(body.vehicle_no ?? ''),
@@ -523,7 +560,8 @@ despatchesRouter.post('/', (req: AuthedRequest, res) => {
       invoiceId, String(body.notes ?? ''),
       String(body.bl_no ?? ''), String(body.container_no ?? ''),
       String(body.etd ?? ''), String(body.eta ?? ''),
-      docsStatus, docsMethod, String(body.docs_date ?? ''), challan,
+      docsStatus, docsMethod, String(body.docs_date ?? ''),
+      carrierCode(body.carrier), trackingUrl(body.tracking_url), challan,
       req.user!.id
     );
     const despatchId = Number(info.lastInsertRowid);
@@ -578,14 +616,16 @@ despatchesRouter.put('/:id', (req: AuthedRequest, res) => {
     db.prepare(
       `UPDATE despatches SET location_id = ?, date = ?, destination = ?, transporter_id = ?, cn_no = ?,
          vehicle_no = ?, tentative_delivery = ?, freight_terms = ?, invoice_id = ?, notes = ?,
-         bl_no = ?, container_no = ?, etd = ?, eta = ?, docs_status = ?, docs_method = ?, docs_date = ?
+         bl_no = ?, container_no = ?, etd = ?, eta = ?, docs_status = ?, docs_method = ?, docs_date = ?,
+         carrier = ?, tracking_url = ?
        WHERE id = ?`
     ).run(
       numOrNull(v('location_id', null)), String(v('date')), String(v('destination')),
       numOrNull(v('transporter_id', null)), String(v('cn_no')), String(v('vehicle_no')),
       String(v('tentative_delivery')), String(v('freight_terms')), invoiceId, String(v('notes')),
       String(v('bl_no')), String(v('container_no')), String(v('etd')), String(v('eta')),
-      docsStatus, docsMethod, String(v('docs_date')), id
+      docsStatus, docsMethod, String(v('docs_date')),
+      carrierCode(v('carrier')), trackingUrl(v('tracking_url')), id
     );
     if (Array.isArray(body.items)) saveItems(id, body.items);
     // Absent means unchanged, the rule the lines follow: a PUT that says
@@ -635,9 +675,12 @@ despatchesRouter.patch('/:id/sea-leg', (req: AuthedRequest, res) => {
   }
   db.prepare(
     `UPDATE despatches SET bl_no = ?, container_no = ?, etd = ?, eta = ?, docs_status = ?, docs_method = ?, docs_date = ?,
-         invoice_id = ?
+         carrier = ?, tracking_url = ?, invoice_id = ?
       WHERE id = ?`
-  ).run(v('bl_no'), v('container_no'), v('etd'), v('eta'), docsStatus, docsMethod, v('docs_date'), invoiceId, id);
+  ).run(
+    v('bl_no'), v('container_no'), v('etd'), v('eta'), docsStatus, docsMethod, v('docs_date'),
+    carrierCode(v('carrier')), trackingUrl(v('tracking_url')), invoiceId, id,
+  );
   res.json(withItems(accessible(req, id)!));
 });
 

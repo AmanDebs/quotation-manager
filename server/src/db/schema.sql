@@ -1769,6 +1769,16 @@ CREATE TABLE IF NOT EXISTS despatches (
   docs_status TEXT NOT NULL DEFAULT '',
   docs_method TEXT NOT NULL DEFAULT '',
   docs_date TEXT NOT NULL DEFAULT '',
+  -- Which shipping line carried it, and where to track it online. The line is
+  -- a code from `services/carriers.ts` -- **picked, never derived from the
+  -- container prefix**, which names the owner of the box rather than the line
+  -- (see that file). Free text behind the picker, the `unitOptions` rule, so a
+  -- line the list does not hold can still be named; it then prints without a
+  -- link unless `tracking_url` gives it one. A pasted link always wins, which
+  -- is what covers a forwarder's house bill or an air waybill -- neither of
+  -- which any carrier site can look up.
+  carrier TEXT NOT NULL DEFAULT '',
+  tracking_url TEXT NOT NULL DEFAULT '',
   freight_terms TEXT NOT NULL DEFAULT '',
   -- The delivery challan's own number, claimed when the trip is recorded.
   -- Despatches deliberately had no number of their own -- the desk sheet

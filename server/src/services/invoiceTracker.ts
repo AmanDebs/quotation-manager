@@ -1,4 +1,5 @@
 import { db } from '../db/connection.js';
+import { trackingFor, type Tracking } from './carriers.js';
 import { invoiceReceivable } from './receivables.js';
 import { round2 } from './totals.js';
 
@@ -59,6 +60,16 @@ export interface TrackerShipment {
   docs_status: string;
   docs_method: string;
   docs_date: string;
+  /** The shipping line's code, as `services/carriers.ts` names it; `''` when nobody has said. */
+  carrier: string;
+  /** A link pasted for this shipment — a forwarder's portal, an airline. Wins over the list's. */
+  tracking_url: string;
+  /**
+   * Where to track it online, **worked out on the server** so the tracker,
+   * the register and the download cannot come to point at different pages.
+   * `null` when the record cannot say whose site to open.
+   */
+  tracking: Tracking | null;
 }
 
 export interface TrackerRow {
@@ -162,14 +173,21 @@ export function shipmentsByInvoice(invoiceIds: number[]): Map<number, TrackerShi
   const out = new Map<number, TrackerShipment[]>();
   if (!invoiceIds.length) return out;
   const marks = invoiceIds.map(() => '?').join(',');
-  const toShipment = (s: Record<string, unknown>, linked: boolean): TrackerShipment => ({
-    despatch_id: Number(s.despatch_id), linked,
-    bl_no: String(s.bl_no ?? ''), container_no: String(s.container_no ?? ''),
-    etd: String(s.etd ?? ''), eta: String(s.eta ?? ''),
-    docs_status: String(s.docs_status ?? ''), docs_method: String(s.docs_method ?? ''), docs_date: String(s.docs_date ?? ''),
-  });
+  const toShipment = (s: Record<string, unknown>, linked: boolean): TrackerShipment => {
+    const base = {
+      bl_no: String(s.bl_no ?? ''), container_no: String(s.container_no ?? ''),
+      carrier: String(s.carrier ?? ''), tracking_url: String(s.tracking_url ?? ''),
+    };
+    return {
+      despatch_id: Number(s.despatch_id), linked, ...base,
+      etd: String(s.etd ?? ''), eta: String(s.eta ?? ''),
+      docs_status: String(s.docs_status ?? ''), docs_method: String(s.docs_method ?? ''), docs_date: String(s.docs_date ?? ''),
+      tracking: trackingFor(base),
+    };
+  };
   const linked = db.prepare(
-    `SELECT id AS despatch_id, invoice_id, bl_no, container_no, etd, eta, docs_status, docs_method, docs_date
+    `SELECT id AS despatch_id, invoice_id, bl_no, container_no, etd, eta, docs_status, docs_method, docs_date,
+            carrier, tracking_url
        FROM despatches WHERE invoice_id IN (${marks})
       ORDER BY date, id`
   ).all(...invoiceIds) as Record<string, unknown>[];
@@ -180,7 +198,7 @@ export function shipmentsByInvoice(invoiceIds: number[]): Map<number, TrackerShi
   }
   const viaOrder = db.prepare(
     `SELECT i.id AS invoice_id, d.id AS despatch_id, d.bl_no, d.container_no, d.etd, d.eta,
-            d.docs_status, d.docs_method, d.docs_date
+            d.docs_status, d.docs_method, d.docs_date, d.carrier, d.tracking_url
        FROM commercial_invoices i
        JOIN despatches d
          ON d.order_id = COALESCE(i.order_id, (SELECT order_id FROM proforma_invoices WHERE id = i.pi_id))
