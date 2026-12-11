@@ -1483,6 +1483,45 @@ export interface DueReport {
 }
 
 /**
+ * Who orders repeatedly, and who has stopped (2026-12-11). Exclusive bands,
+ * so a customer reads once under one word; the two cumulative figures the
+ * client asked for are the strip's.
+ */
+export type ActivityBand = 'active' | 'quiet' | 'dormant' | 'never';
+/** Money only adds up within one currency, so the cell lists rather than sums. */
+export interface CustomerValue { currency: string; amount: number }
+export interface CustomerActivityRow {
+  id: number;
+  name: string;
+  city: string;
+  country: string;
+  /** 0 for a customer taken out of use — off the sheet unless asked for. */
+  active: number;
+  owner_name: string;
+  /** Over the same set as both dates: dated, and not cancelled. */
+  orders: number;
+  /** `''` where there is no dated order on record. */
+  first_order: string;
+  last_order: string;
+  /** Whole calendar months; **null** when there is no dated order. */
+  months_since: number | null;
+  status: ActivityBand;
+  value: CustomerValue[];
+}
+export interface CustomerActivity {
+  today: string;
+  quiet_months: number;
+  dormant_months: number;
+  rows: CustomerActivityRow[];
+  /** Cumulative — *no order in 3 months* is quiet + dormant, measured with the Status filter left out. */
+  quiet_count: number;
+  dormant_count: number;
+  /** Counted whether or not they are on the sheet, so the tick can offer a figure. */
+  never_count: number;
+  currencies: string[];
+}
+
+/**
  * How fast a product is made, and where that figure came from — the screen
  * says which, so a measurement over two days can be disagreed with.
  */

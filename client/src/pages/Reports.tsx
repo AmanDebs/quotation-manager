@@ -8,6 +8,7 @@ import { api } from '../api/client';
 import type {
   ReportPivot, DispatchReport, DueReport, DueInvoice, DueColour,
   BookReport, BookDoc, PriceHistory, PriceSeries, PricePoint, Customer, Product,
+  CustomerActivity, ActivityBand,
 } from '../types';
 import {
   PageHeader, Card, Select, Input, SegmentedTabs, ExportTabs, EmptyState, DownloadButton,
@@ -45,7 +46,7 @@ import type { ProductionPivot, RunSetup } from '../types';
  * date columns are the server's: a month with nothing in it is still a
  * column, so the sheet reads Apr…Mar with the gaps visible.
  */
-type View = 'planned' | 'unscheduled' | 'dispatch' | 'due' | 'book' | 'price-history' | 'production';
+type View = 'planned' | 'unscheduled' | 'dispatch' | 'due' | 'book' | 'price-history' | 'customers' | 'production';
 
 const TABS: { key: View; label: string; needs: string; subtitle: string }[] = [
   { key: 'planned', label: 'Planned for production', needs: 'proforma', subtitle: 'Proformas with a sales order booked, by the date production is planned for' },
@@ -64,6 +65,11 @@ const TABS: { key: View; label: string; needs: string; subtitle: string }[] = [
    * spans the three selling documents and the server decides per kind.
    */
   { key: 'price-history', label: 'Price history', needs: 'order', subtitle: 'What one product has been priced at over time, and to whom — every rate shown per 1000 pieces' },
+  /*
+   * `order`, and one function is one guard: this sheet reads sales orders and
+   * nothing else. `view` is enough — nothing here writes.
+   */
+  { key: 'customers', label: 'Customer activity', needs: 'order', subtitle: 'How many orders each customer has given, when they last ordered, and who has gone quiet' },
   /*
    * `work_order`, the cell the shift plan board itself is read on: the sheet
    * is the same facts folded, so gating it differently would either refuse
@@ -147,6 +153,15 @@ export default function ReportsPage() {
    * holds what the screen holds** by the same keys reaching both.
    */
   const dueColumns = useColumnFilters(DUE_FILTERS);
+  /*
+   * The Customer activity sheet's own header filters and its two ticks, in the
+   * URL for the same reason — so *"Sanjib's customers that have gone quiet"*
+   * is a link somebody can send, and so the download holds what the screen
+   * holds by the same keys reaching both.
+   */
+  const customerColumns = useColumnFilters(CUSTOMER_FILTERS);
+  const [includeNever, setIncludeNever] = useUrlFilter('include_never');
+  const [includeDisabled, setIncludeDisabled] = useUrlFilter('include_disabled');
   // Customer or country, on the Sales book alone. In the URL like every
   // other filter here, so a grouping is a link somebody can send.
   const [by, setBy] = useUrlFilter('by');
@@ -204,6 +219,21 @@ export default function ReportsPage() {
    * are measured there too, over every *other* filter.
    */
   if (view === 'due') for (const [k, v] of dueColumns.params) params.set(k, v);
+  /*
+   * Server-side for the Due sheet's own reason: `months_since` and the band
+   * are computed rather than columns of anything, so the rows are worked out
+   * and then narrowed, in one place. The two ticks go with them.
+   *
+   * **The date range is deliberately not sent.** Dormancy is a question about
+   * *now* — the dashboard's morning cards ignore the range for the same
+   * reason — and "no order in 3 months" measured inside a window is
+   * incoherent. (The boxes are drawn only on the `dispatch` tab anyway.)
+   */
+  if (view === 'customers') {
+    for (const [k, v] of customerColumns.params) params.set(k, v);
+    if (includeNever === '1') params.set('include_never', '1');
+    if (includeDisabled === '1') params.set('include_disabled', '1');
+  }
   if (view === 'production') {
     // The window the boxes are showing, whether or not it was typed — a
     // default the form draws has to be the one the server answers.
@@ -230,7 +260,7 @@ export default function ReportsPage() {
   const query = params.toString();
   const { data, isPending } = useQuery({
     queryKey: ['report', view, query],
-    queryFn: () => api.get<ReportPivot | DispatchReport | DueReport | BookReport | PriceHistory | ProductionPivot>(`/api/reports/${view}${query ? `?${query}` : ''}`),
+    queryFn: () => api.get<ReportPivot | DispatchReport | DueReport | BookReport | PriceHistory | CustomerActivity | ProductionPivot>(`/api/reports/${view}${query ? `?${query}` : ''}`),
     // Without a product the price history has no question to answer, and
     // the route refuses it — so nothing is asked until one is picked.
     enabled: tabs.length > 0 && (view !== 'price-history' || !!product),
@@ -287,7 +317,14 @@ export default function ReportsPage() {
     ? bookData.totals.flatMap((t) => Array.from({ length: t.lines }, () => ({ currency: t.currency })))
     : priceData
       ? priceData.series.flatMap((s) => s.points.map((p) => ({ currency: p.currency })))
-      : !data || view === 'book' || view === 'price-history' || view === 'production'
+      /*
+       * Customer activity is **one table, not a block per currency**: its
+       * grain is the customer, and a block each would give a two-book buyer
+       * two rows with two different "last order" dates. Its Value cell lists
+       * each currency instead, which keeps the never-added rule without
+       * splitting the row.
+       */
+      : !data || view === 'book' || view === 'price-history' || view === 'customers' || view === 'production'
         ? []
         // The Due sheet's rows carry their own currency since they went flat,
         // so these three read alike rather than through a discriminator.
@@ -300,7 +337,14 @@ export default function ReportsPage() {
    * groups' own invoices — one list, so the picker offers exactly who is on
    * the sheet in front of it whichever sheet that is.
    */
-  const spocs = !data || view === 'book' || view === 'price-history' || view === 'production' || view === 'due'
+  /*
+   * **Customer activity is offered no SPOC picker**, deliberately: a SPOC is
+   * per *order*, so narrowing by one would make *last order* mean "last order
+   * handled by Meisha" — a different fact from the one the sheet is about.
+   * The axis for *"my customers who have gone quiet"* is the **Owner** column,
+   * which carries its own funnel.
+   */
+  const spocs = !data || view === 'book' || view === 'price-history' || view === 'customers' || view === 'production' || view === 'due'
     ? []
     : [...new Set((data as ReportPivot | DispatchReport).rows.map((r) => r.spoc))].sort();
   /*
@@ -316,7 +360,7 @@ export default function ReportsPage() {
      * every export here is written to. So it rides the download href alone.
      */
     const q = new URLSearchParams(query);
-    if (spoc && view !== 'book' && view !== 'price-history' && view !== 'due') q.set('spoc', spoc);
+    if (spoc && view !== 'book' && view !== 'price-history' && view !== 'due' && view !== 'customers') q.set('spoc', spoc);
     return `/api/reports/${view}/export${q.toString() ? `?${q}` : ''}`;
   })();
 
@@ -575,6 +619,18 @@ export default function ReportsPage() {
           columns={dueColumns}
           facetQuery={query}
           subtotals={subtotals === '1'}
+          listUrl={listUrl}
+        />
+      ) : view === 'customers' ? (
+        <CustomerActivityTable
+          report={data as CustomerActivity}
+          columns={customerColumns}
+          facetQuery={query}
+          includeNever={includeNever === '1'}
+          onIncludeNever={(v) => setIncludeNever(v ? '1' : '')}
+          includeDisabled={includeDisabled === '1'}
+          onIncludeDisabled={(v) => setIncludeDisabled(v ? '1' : '')}
+          exportSide={exportFilter}
           listUrl={listUrl}
         />
       ) : (
@@ -1646,4 +1702,261 @@ function productionLabel(
   if (dim === 'shift') return setup?.shifts.find((sh) => sh.key === value)?.label ?? value;
   if (dim === 'signed') return value === 'done' ? 'Signed off' : 'Open';
   return value;
+}
+
+/* ------------------------------------------------------------------ *
+ * Customer activity: repeat orders, and who has gone quiet
+ * ------------------------------------------------------------------ */
+
+/**
+ * The band in the words the cell prints — the Status funnel's own tick list,
+ * since the stored value is `quiet` and the column reads *Quiet (3m+)*, which
+ * a dropdown showing the raw word would contradict.
+ */
+const BAND_LABEL: Record<ActivityBand, string> = {
+  active: 'Active',
+  quiet: 'Quiet (3m+)',
+  dormant: 'Dormant (6m+)',
+  never: 'Never ordered',
+};
+
+/**
+ * **The colour is on the one cell that carries the band**, and *Active* has
+ * none — the Due sheet's own rule since 2026-12-08 (*"Do not make whole line
+ * red just add red on due date"*): a signal that covers every row signals
+ * nothing, and on a healthy book most rows are active.
+ */
+const BAND_TEXT: Record<ActivityBand, string> = {
+  active: 'text-slate-600',
+  quiet: 'text-amber-700 font-semibold',
+  dormant: 'text-red-700 font-semibold',
+  never: 'text-slate-400',
+};
+
+/**
+ * The sheet's header filters. The keys and the labels are the server's
+ * `CUSTOMER_FILTERABLE`, so a funnel and the rows it narrows are one
+ * description rather than two.
+ *
+ * **Value carries none**, deliberately: it is a figure per currency, so a
+ * single numeric range could only ever mean *some* currency — and money is
+ * never compared across them here.
+ */
+const CUSTOMER_FILTERS: ColumnFilterSpec[] = [
+  { key: 'customer', label: 'Customer', kind: 'values' },
+  { key: 'city', label: 'City', kind: 'values' },
+  { key: 'country', label: 'Country', kind: 'values' },
+  { key: 'owner', label: 'Owner', kind: 'values' },
+  { key: 'orders', label: 'Orders', kind: 'numbers' },
+  { key: 'first_order', label: 'First order', kind: 'dates' },
+  { key: 'last_order', label: 'Last order', kind: 'dates' },
+  { key: 'months', label: 'Months since', kind: 'numbers' },
+  { key: 'status', label: 'Status', kind: 'values', labels: BAND_LABEL },
+];
+
+/**
+ * How many orders each customer has given, when they last ordered, and who has
+ * gone quiet (2026-12-11, the user having asked how to check whether a
+ * customer has repeat orders, then: *"it should also tell me if a customer has
+ * not given any orders in last 3 months and last 6 months"*).
+ *
+ * One row per customer, flat with a funnel on every heading — the Due sheet's
+ * shape, and the reason this reuses `useColumnFilters` and `ColumnFilter`
+ * rather than growing its own.
+ *
+ * **Sorted longest-since-last-order first**, so the sheet opens on the
+ * customers worth a call; never-ordered last, being a different kind of row.
+ * No heading sort, the call the order book and the Due sheet both make.
+ */
+function CustomerActivityTable({
+  report, columns, facetQuery, includeNever, onIncludeNever,
+  includeDisabled, onIncludeDisabled, exportSide, listUrl,
+}: {
+  report: CustomerActivity;
+  columns: ColumnFilters;
+  /** Every filter the sheet is under, so a tick list offers reachable values only. */
+  facetQuery: string;
+  includeNever: boolean;
+  onIncludeNever: (v: boolean) => void;
+  includeDisabled: boolean;
+  onIncludeDisabled: (v: boolean) => void;
+  /** `'1'`, `'0'` or blank — which half of the book the bands were measured over. */
+  exportSide: string;
+  listUrl: (path: string, extra?: Record<string, string>) => string;
+}) {
+  const rows = report.rows;
+  const num = 'whitespace-nowrap py-1.5 pr-3 text-right tabular-nums';
+  const dash = <span className="text-slate-300">—</span>;
+
+  const filterFor = (key: string) => {
+    const spec = CUSTOMER_FILTERS.find((c) => c.key === key)!;
+    return (
+      <ColumnFilter
+        column={key}
+        kind={spec.kind}
+        label={spec.label}
+        labels={spec.labels}
+        value={columns.get(key)}
+        onChange={(v) => columns.set(key, v)}
+        query={facetQuery}
+        path="/api/reports/customers/facet"
+      />
+    );
+  };
+  const head = (key: string, label: string, right = false) => (
+    <th className="whitespace-nowrap pb-2 pr-3">
+      <span className={`flex items-center gap-0.5${right ? ' justify-end' : ''}`}>{label}{filterFor(key)}</span>
+    </th>
+  );
+
+  /**
+   * The client's own two figures, **cumulative** — and each is the chip that
+   * narrows to exactly the rows behind it, so the number and the list cannot
+   * come apart. They are measured with the Status filter left out, which is
+   * what lets a chip keep its figure once it has been pressed.
+   */
+  const band = (values: ActivityBand[]) => () => columns.set('status', { values });
+  const picked = columns.get('status')?.values ?? [];
+  const isSet = (values: ActivityBand[]) =>
+    picked.length === values.length && values.every((v) => picked.includes(v));
+  const chip = (on: boolean, tone: string) =>
+    `rounded px-1.5 py-0.5 ${on ? `${tone} ring-1 ring-current/30` : 'hover:bg-slate-100'}`;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+        <span className="font-semibold text-slate-700">
+          {rows.length} customer{rows.length === 1 ? '' : 's'}
+        </span>
+        <button
+          type="button"
+          className={chip(isSet(['quiet', 'dormant']), 'bg-amber-50 text-amber-800')}
+          onClick={band(['quiet', 'dormant'])}
+          title={`Last ordered ${report.quiet_months} months ago or more`}
+        >
+          {report.quiet_count} no order in {report.quiet_months} months
+        </button>
+        <button
+          type="button"
+          className={chip(isSet(['dormant']), 'bg-red-50 text-red-800')}
+          onClick={band(['dormant'])}
+          title={`Last ordered ${report.dormant_months} months ago or more`}
+        >
+          {report.dormant_count} no order in {report.dormant_months} months
+        </button>
+        {/*
+          Counted whether or not they are on the sheet, so the tick can carry
+          a figure rather than being a control nobody knows the size of. They
+          are **off by default**: the book holds ~820 customers against ~200
+          that have ever ordered, and a name that never ordered trivially
+          satisfies "no orders in 6 months" — which would bury the customers
+          who actually lapsed. Neither figure above counts them.
+        */}
+        {(report.never_count > 0 || includeNever) && (
+          <label className="flex items-center gap-1" title="Names in the customer book with no dated order against them — not counted in either figure">
+            <input type="checkbox" checked={includeNever} onChange={(e) => onIncludeNever(e.target.checked)} />
+            show {report.never_count} never ordered
+          </label>
+        )}
+        <label className="flex items-center gap-1" title="Customers taken out of use — retired on purpose, so off the sheet unless asked for">
+          <input type="checkbox" checked={includeDisabled} onChange={(e) => onIncludeDisabled(e.target.checked)} />
+          include disabled
+        </label>
+      </div>
+
+      {/*
+        What the export/domestic control means **here**, which is not what it
+        means on the sheets beside this one: it narrows the orders rather than
+        the customers, so a buyer with no order on this side of the book reads
+        *Never ordered* rather than disappearing. Said on the page, the way the
+        Dispatch and Due tabs print their own scope line.
+      */}
+      {(exportSide === '0' || exportSide === '1') && (
+        <p className="text-xs text-slate-500">
+          Counting {exportSide === '1' ? 'export' : 'domestic'} orders only — a customer with none on this
+          side of the book reads <em>Never ordered</em> rather than leaving the sheet.
+        </p>
+      )}
+
+      <FilteredByStrip
+        columns={columns.filtered}
+        onClear={(key) => columns.set(key, {})}
+        onClearAll={columns.clearAll}
+      />
+
+      {rows.length === 0 ? (
+        <Card>
+          <EmptyState message={columns.filtered.length > 0
+            ? 'Nothing matches those filters.'
+            : 'No customer has a dated order on record.'}
+          />
+        </Card>
+      ) : (
+        <Card className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className={TH_CLASS}>
+                {head('customer', 'Customer')}
+                {head('owner', 'Owner')}
+                {head('orders', 'Orders', true)}
+                {head('first_order', 'First order')}
+                {head('last_order', 'Last order')}
+                {head('months', 'Months since', true)}
+                {head('status', 'Status')}
+                <th className="whitespace-nowrap pb-2 pr-3 text-right">Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="whitespace-nowrap py-1.5 pr-3">
+                    <Link to={`/customers/${r.id}`} className="font-medium hover:underline">{r.name}</Link>
+                    {/* The Customers page's own mark for a row taken out of use. */}
+                    {r.active === 0 && <span className="ml-1 text-xs text-slate-400">(disabled)</span>}
+                    {(r.city || r.country) && (
+                      <div className="text-xs font-normal text-slate-400">{[r.city, r.country].filter(Boolean).join(', ')}</div>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap py-1.5 pr-3">{r.owner_name || dash}</td>
+                  <td className={num}>
+                    {r.orders > 0 ? (
+                      /*
+                        Into the order book, narrowed to this customer — with
+                        **`status=all`**, because this count includes completed
+                        orders and that book's blank default hides them. Without
+                        it the list would show fewer orders than the figure
+                        clicked from, which is the one thing a drill-through
+                        must not do.
+                      */
+                      <Link
+                        to={listUrl('/orders', { view: 'orders', 'f.customer': r.name, status: 'all' })}
+                        className="rounded px-1 hover:bg-brand-50 hover:text-brand-700"
+                        title="Open the sales order book for this customer"
+                      >
+                        {r.orders}
+                      </Link>
+                    ) : <span className="text-slate-300">0</span>}
+                  </td>
+                  <td className="whitespace-nowrap py-1.5 pr-3">{r.first_order ? fmtDate(r.first_order) : dash}</td>
+                  <td className="whitespace-nowrap py-1.5 pr-3">{r.last_order ? fmtDate(r.last_order) : dash}</td>
+                  <td className={num}>{r.months_since == null ? dash : r.months_since}</td>
+                  <td className={`whitespace-nowrap py-1.5 pr-3 ${BAND_TEXT[r.status]}`}>{BAND_LABEL[r.status]}</td>
+                  {/*
+                    One figure per currency, listed rather than summed — money
+                    only adds up within one, and most customers deal in one, so
+                    this is a single figure on nearly every row.
+                  */}
+                  <td className={num}>
+                    {r.value.length === 0 ? dash : r.value.map((v) => (
+                      <div key={v.currency}>{fmtMoneyRound(v.amount, v.currency)}</div>
+                    ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
+    </div>
+  );
 }

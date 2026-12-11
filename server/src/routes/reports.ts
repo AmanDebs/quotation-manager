@@ -13,6 +13,10 @@ import {
 import { readColumnFilters, isColumnOf } from '../services/columnFilters.js';
 import { priceHistory, type PriceHistory } from '../services/priceHistory.js';
 import {
+  customerActivity, customerFacet, CUSTOMER_FILTERABLE, BAND_LABEL,
+  type ActivityOptions,
+} from '../services/customerActivity.js';
+import {
   pivotProduction, PROD_OTHER, SHIFT_LABELS,
   type ProductionFilter, type ProductionPivot,
 } from '../services/productionReport.js';
@@ -547,4 +551,94 @@ reportsRouter.get('/production/export', requirePermission('work_order'), (req: A
     rows.push(total);
   }
   sendXlsx(res, 'Production', cols, rows);
+});
+
+/* ------------------------------------------------------------------ *
+ * Customer activity: repeat orders, and who has gone quiet
+ * ------------------------------------------------------------------ */
+
+/**
+ * **`order`, and `view` is enough** — nothing here writes. The sheet reads
+ * sales orders and nothing else, so one function is one guard, which is the
+ * `book` tab's own gate; Quality, holding `order: none`, is refused.
+ *
+ * It goes through the page's existing `filter()`, so the export/domestic and
+ * company controls narrow it for free — but note what that *means* here: the
+ * flag narrows the **orders**, not the customers, so under *Export* the bands
+ * read "no export order in 3 months" and a purely domestic buyer reads *Never
+ * ordered*. The page says so in a line under the control.
+ *
+ * **The page's date range is ignored**, like the dashboard's morning cards:
+ * dormancy is a question about *now*, and measuring "no order in 3 months"
+ * inside a window is incoherent. (It is drawn only on the `dispatch` tab.)
+ */
+const activityFilters = (req: AuthedRequest) =>
+  readColumnFilters(req.query as Record<string, unknown>, CUSTOMER_FILTERABLE);
+
+const activityOpts = (req: AuthedRequest): ActivityOptions => ({
+  includeNever: req.query.include_never === '1',
+  includeDisabled: req.query.include_disabled === '1',
+});
+
+reportsRouter.get('/customers/export', requirePermission('order'), (req: AuthedRequest, res) => {
+  const a = customerActivity(filter(req, 'c.id'), todayIso(), activityOpts(req), activityFilters(req));
+  /*
+   * One row per customer, which is the shape on screen — and the value as
+   * **one numeric column per currency**, built from the currencies the
+   * filtered rows actually carry. The cell on screen lists them because a
+   * column each would be mostly empty on a two-book desk; in a file a text
+   * cell like `₹3,50,000 · $12,000` could not be summed, which is the one way
+   * an export can be useless while looking right (`xlsx.ts`'s own rule).
+   */
+  const rows: Row[] = a.rows.map((r) => {
+    const row: Row = {
+      customer: r.name, city: r.city, country: r.country, owner: r.owner_name,
+      orders: r.orders, first_order: r.first_order, last_order: r.last_order,
+      months: r.months_since, status: BAND_LABEL[r.status],
+    };
+    for (const v of r.value) row[`v:${v.currency}`] = v.amount;
+    return row;
+  });
+  const cols: Column<Row>[] = [
+    { header: 'Customer', value: (r) => String(r.customer ?? '') },
+    { header: 'City', value: (r) => String(r.city ?? '') },
+    { header: 'Country', value: (r) => String(r.country ?? '') },
+    { header: 'Owner', value: (r) => String(r.owner ?? '') },
+    { header: 'Orders', value: (r) => (r.orders as number), type: 'number' },
+    { header: 'First order', value: (r) => (r.first_order as string) || null, type: 'date' },
+    { header: 'Last order', value: (r) => (r.last_order as string) || null, type: 'date' },
+    // Blank, never zero, on a customer who has no dated order to count from.
+    { header: 'Months since', value: (r) => (r.months as number | null), type: 'number' },
+    { header: 'Status', value: (r) => String(r.status ?? '') },
+    ...a.currencies.map((cur): Column<Row> => ({
+      header: `Value (${cur || 'no currency'})`,
+      value: (r) => (r[`v:${cur}`] as number | undefined) ?? null,
+      type: 'money',
+    })),
+  ];
+  sendXlsx(res, 'Customer activity', cols, rows);
+});
+
+/**
+ * One column's tick list, over every *other* filter on the sheet — the Due
+ * sheet's own `/facet`, answering the same shape. A column this build does not
+ * know is refused by name, and one filtered by a range has no list to offer,
+ * which is said rather than answered with an empty one.
+ */
+reportsRouter.get('/customers/facet', requirePermission('order'), (req: AuthedRequest, res) => {
+  const column = String(req.query.column ?? '');
+  if (!isColumnOf(CUSTOMER_FILTERABLE, column)) {
+    return res.status(400).json({ error: `Not a filterable column: ${column}` });
+  }
+  if (CUSTOMER_FILTERABLE[column].kind !== 'values') {
+    return res.status(400).json({ error: `${column} is filtered by range, not by a list of values` });
+  }
+  return res.json(customerFacet(
+    filter(req, 'c.id'), todayIso(), column, activityOpts(req), activityFilters(req),
+    { search: String(req.query.search ?? '') },
+  ));
+});
+
+reportsRouter.get('/customers', requirePermission('order'), (req: AuthedRequest, res) => {
+  res.json(customerActivity(filter(req, 'c.id'), todayIso(), activityOpts(req), activityFilters(req)));
 });
