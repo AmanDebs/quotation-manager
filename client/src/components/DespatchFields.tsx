@@ -1,6 +1,8 @@
 import type { Order, Despatch, DespatchItem, Location, Transporter, OrderBatch } from '../types';
 import { Input, Textarea, Select, Field, Card, FIELD_GRID, CAPTION_CLASS } from './ui';
+import { CarrierPicker } from './CarrierPicker';
 import { fmtQty, today } from '../lib/format';
+import { useCarriers, suggestCarrier } from '../lib/useCarriers';
 import { piecesOrdered } from '../lib/pieces';
 
 /**
@@ -143,6 +145,19 @@ export function DespatchFields({
   onChange: (d: Partial<Despatch>) => void;
 }) {
   const set = (patch: Partial<Despatch>) => onChange({ ...draft, ...patch });
+  const carriers = useCarriers();
+  /*
+   * The container number suggests a line, and the suggestion **fills a blank
+   * picker and never overrides a pick** — a default, not a rule, the shape the
+   * packing weights and the box counts already take. The prefix names the
+   * owner of the box rather than the carrier, so it is right about half the
+   * time on this book; filling a blank costs a correction where overriding a
+   * pick would quietly undo somebody's answer.
+   */
+  const setContainer = (container_no: string) => {
+    const suggested = (draft.carrier ?? '').trim() ? '' : suggestCarrier(carriers, container_no);
+    set(suggested ? { container_no, carrier: suggested } : { container_no });
+  };
   const rows: DespatchItem[] = draft.items ?? [];
   const setRow = (i: number, patch: Partial<DespatchItem>) =>
     set({ items: rows.map((r, idx) => (idx === i ? { ...r, ...patch } : r)) });
@@ -207,12 +222,44 @@ export function DespatchFields({
         the quotation's Containers field follows — a value entered before this
         was gated must stay visible and clearable.
       */}
-      {(isExport || draft.bl_no || draft.container_no || draft.etd || draft.eta || draft.docs_status) && (
+      {(isExport || draft.bl_no || draft.container_no || draft.etd || draft.eta || draft.docs_status
+        || draft.carrier || draft.tracking_url) && (
         <>
           <div className={`${CAPTION_CLASS} mt-4`}>Shipment</div>
           <div className={`mt-1 ${FIELD_GRID}`}>
             <Field label="BL number"><Input value={draft.bl_no ?? ''} onChange={(e) => set({ bl_no: e.target.value })} placeholder="e.g. Maersk-259385658" /></Field>
-            <Field label="Container number"><Input value={draft.container_no ?? ''} onChange={(e) => set({ container_no: e.target.value })} placeholder="e.g. 262183004" /></Field>
+            <Field label="Container number"><Input value={draft.container_no ?? ''} onChange={(e) => setContainer(e.target.value)} placeholder="e.g. 262183004" /></Field>
+            {/*
+              The shipping line, picked rather than derived — a container
+              prefix names the owner of the box and not the line carrying it,
+              so on this book it would be wrong about half the time and a link
+              to the wrong carrier reads as the app having lost the shipment.
+              Free text behind the list (`unitOptions`' rule), so a forwarder
+              nobody has added can still be written down; it then prints
+              without a link until Tracking link gives it one.
+            */}
+            <Field label="Shipping line">
+              <CarrierPicker
+                carriers={carriers}
+                value={draft.carrier ?? ''}
+                onChange={(carrier) => set({ carrier })}
+              />
+            </Field>
+            {/*
+              A pasted link wins over the list, which is what makes this usable
+              on their real book: a forwarder's house bill and an air waybill
+              are looked up on nobody's carrier site, and nothing derived will
+              ever produce that page. It is also the escape if a template in
+              `services/carriers.ts` goes stale. The server keeps only an
+              http(s) link.
+            */}
+            <Field label="Tracking link">
+              <Input
+                value={draft.tracking_url ?? ''}
+                onChange={(e) => set({ tracking_url: e.target.value })}
+                placeholder="https://… (a forwarder's own page)"
+              />
+            </Field>
             {/* Real dates, unlike Tentative delivery above: an arrivals list has
                 to sort and count down, which "5-6 Days" cannot do. */}
             <Field label="ETD"><Input type="date" min={draft.date || undefined} value={draft.etd ?? ''} onChange={(e) => set({ etd: e.target.value })} /></Field>

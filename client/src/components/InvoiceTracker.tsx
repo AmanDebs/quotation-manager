@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { TrackerRow, TrackerShipment, TrackerSummary, Customer } from '../types';
 import { Card, Select, Input, Field, Button, Modal, EmptyState, ErrorText, Pagination, DownloadButton, TH_CLASS, CAPTION_CLASS } from '../components/ui';
+import { CarrierPicker } from '../components/CarrierPicker';
+import { useCarriers } from '../lib/useCarriers';
 import { fmtDate, fmtMoney } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
 import { usePagedList, PAGE_SIZE } from '../lib/usePagedList';
@@ -87,6 +89,61 @@ function ReferenceCell({ shipments }: { shipments: TrackerShipment[] }) {
 }
 
 /**
+ * Where the box actually is — the shipping line's own tracking page, one link
+ * per trip (2026-12-11, the client with this page in front of them:
+ * *"Shipping online tracking : Maersk and Tracking details"*).
+ *
+ * The register has held a BL and a container number since the sea leg was
+ * added and neither answers *where is it*; that question is answered on the
+ * carrier's site, and nothing here said which carrier, let alone linked.
+ *
+ * **The link is the server's** (`trackingFor` in `services/carriers.ts`), not
+ * built here: the tracker, the register and the download would otherwise each
+ * have their own idea of a carrier's URL, and a wrong one comes back *not
+ * found*, which reads as the app having lost the shipment.
+ *
+ * Where the link is not a deep one — CMA CGM's numbered URL answers 403 to
+ * anything that is not a browser, so that line gets its tracking page — the
+ * **reference is printed beside it to paste**, which is the difference between
+ * a link that finishes the job and one that starts it.
+ *
+ * An em-dash where the record cannot say whose site to open: a trip with a
+ * container and no line named is the ordinary state of the imported backlog,
+ * and a blank cell would read as a fault where a dash reads as an absence.
+ */
+function TrackingCell({ shipments }: { shipments: TrackerShipment[] }) {
+  if (!shipments.some((s) => s.tracking)) return <span className="text-slate-400">—</span>;
+  return (
+    <div className="space-y-0.5">
+      {shipments.map((s) => (
+        <div key={s.despatch_id}>
+          {s.tracking ? (
+            <>
+              <a
+                href={s.tracking.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-brand-600 hover:underline"
+                title={s.tracking.typed ? 'A link recorded for this shipment' : `Track on ${s.tracking.label}'s own site`}
+              >
+                {s.tracking.label}
+              </a>
+              {s.tracking.ref && (
+                <span className={`ml-1 ${CAPTION_CLASS} text-slate-400`} title="Their page asks for this reference — copy it in.">
+                  {s.tracking.ref}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-slate-400">—</span>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
  * Revise the sea leg and the due date. One dialog for the row, with a block
  * per trip: an invoice is nearly always one container, and the rare one
  * billed across two is edited trip by trip rather than through a merged form
@@ -96,6 +153,9 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
   row: TrackerRow; canDispatch: boolean; canInvoice: boolean; onClose: () => void;
 }) {
   const qc = useQueryClient();
+  // Asked only where the field is drawn — a login without `dispatch: full`
+  // sees no sea-leg block, so there is nothing to pick a line for.
+  const carriers = useCarriers(canDispatch);
   const [ships, setShips] = useState<TrackerShipment[]>(row.shipments ?? []);
   // Trips found through the order are offered to be linked, ticked by default:
   // that is the fact the person opening this row is almost always here to record.
@@ -115,6 +175,7 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
           await api.patch(`/api/despatches/${s.despatch_id}/sea-leg`, {
             bl_no: s.bl_no, container_no: s.container_no, etd: s.etd, eta: s.eta,
             docs_status: s.docs_status, docs_method: s.docs_method, docs_date: s.docs_date,
+            carrier: s.carrier, tracking_url: s.tracking_url,
             ...(link.has(s.despatch_id) ? { invoice_id: row.id } : {}),
           });
         }
@@ -167,6 +228,23 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
               </Select>
             </Field>
             <Field label="Documents date"><Input type="date" value={s.docs_date} onChange={(e) => setShip(i, { docs_date: e.target.value })} /></Field>
+            {/*
+              The shipping line, picked rather than derived from the container
+              prefix — that prefix names the owner of the box, and on this
+              book half of them are a leasing company's. Beside it the pasted
+              link, which wins over the list and is the only answer for a
+              forwarder's house bill or an air waybill.
+            */}
+            <Field label="Shipping line">
+              <CarrierPicker carriers={carriers} value={s.carrier} onChange={(carrier) => setShip(i, { carrier })} />
+            </Field>
+            <Field label="Tracking link">
+              <Input
+                value={s.tracking_url}
+                onChange={(e) => setShip(i, { tracking_url: e.target.value })}
+                placeholder="https://… (a forwarder's own page)"
+              />
+            </Field>
           </div>
         </div>
       ))}
@@ -264,6 +342,7 @@ export default function InvoiceTracker() {
                 {withSea && <th className="pb-2 pr-3">ETD</th>}
                 {withSea && <th className="pb-2 pr-3">ETA</th>}
                 {withSea && <th className="pb-2 pr-3">Documents</th>}
+                {withSea && <th className="pb-2 pr-3">Tracking</th>}
                 <th className="pb-2 pr-3 text-right">Advance received</th>
                 <th className="pb-2 pr-3 text-right">Balance</th>
                 <th className="pb-2 pr-3">Due date</th>
@@ -312,6 +391,11 @@ export default function InvoiceTracker() {
                         render={(s) => [DOCS_LABEL[s.docs_status] ?? s.docs_status, METHOD_LABEL[s.docs_method] ?? s.docs_method,
                           s.docs_date ? fmtDate(s.docs_date) : ''].filter(Boolean).join(' · ')}
                       />
+                    </td>
+                  )}
+                  {withSea && (
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      <TrackingCell shipments={r.shipments ?? []} />
                     </td>
                   )}
                   <td

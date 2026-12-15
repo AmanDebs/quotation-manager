@@ -936,6 +936,14 @@ export interface Despatch {
   docs_status: string;
   docs_method: string;
   docs_date: string;
+  /**
+   * The shipping line, picked rather than derived (a container prefix names
+   * the owner of the box, not the line carrying it), and a link pasted for
+   * this trip where no carrier's own page can answer — a forwarder's house
+   * bill, an air waybill. Both blank on a domestic lorry.
+   */
+  carrier: string;
+  tracking_url: string;
   /** Nullable: goods can leave before the invoice is raised. */
   invoice_id: number | null;
   notes: string;
@@ -1643,6 +1651,31 @@ export interface MaterialSchedule {
   has_unscheduled: boolean;
 }
 
+/**
+ * A shipping line, as `GET /api/despatches/carriers` names it — the server's
+ * own vocabulary (`services/carriers.ts`), fetched rather than copied, so the
+ * picker can never offer a code the link builder does not know.
+ */
+export interface Carrier {
+  code: string;
+  name: string;
+  /** Container prefixes this line owns, which is what the form suggests from. */
+  prefixes: string[];
+}
+
+/**
+ * Where to track one shipment online, worked out on the server so the tracker,
+ * the register and the download cannot point at different pages.
+ */
+export interface Tracking {
+  href: string;
+  /** The line's name, or *Tracking* for a link somebody pasted. */
+  label: string;
+  /** The reference to paste, where the link is not a deep one. Blank otherwise. */
+  ref: string;
+  typed: boolean;
+}
+
 /** One trip billed under an invoice, as the invoice tracker shows it. */
 export interface TrackerShipment {
   despatch_id: number;
@@ -1650,6 +1683,12 @@ export interface TrackerShipment {
   linked: boolean;
   bl_no: string; container_no: string; etd: string; eta: string;
   docs_status: string; docs_method: string; docs_date: string;
+  /** The shipping line's code; `''` when nobody has said which. */
+  carrier: string;
+  /** A link pasted for this trip — a forwarder's portal, an airline. Wins over the list's. */
+  tracking_url: string;
+  /** `null` when the record cannot say whose site to open. */
+  tracking: Tracking | null;
 }
 
 /**

@@ -93,10 +93,16 @@ export const CARRIERS: Carrier[] = [
  *
  * ONE, COSCO, Evergreen and the rest are **deliberately absent**: writing
  * their URLs from memory is the guess this file exists to refuse, and an
- * unverified link is worse than none. A line not on the list is still
- * nameable — the picker takes free text, the `unitOptions` rule — and
- * `tracking_url` gives that shipment a link. Adding one here is three lines
- * once somebody has opened the page and confirmed it.
+ * unverified link is worse than none.
+ *
+ * A line not on the list is still **storable** — `carrierCode` keeps what it
+ * is given, the `unitOptions` rule, so a trip naming one goes on naming it and
+ * `CarrierPicker` lists it marked rather than clearing it. What gives such a
+ * shipment a link is `tracking_url`, the pasted one, which is the honest
+ * answer for a forwarder or an airline anyway. The picker itself offers this
+ * list alone: a name typed into it would buy a label and no link, where the
+ * link is the whole point. Adding a line here is three lines once somebody
+ * has opened the page and confirmed it.
  */
 
 const BY_CODE = new Map(CARRIERS.map((c) => [c.code, c]));

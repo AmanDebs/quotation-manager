@@ -6,6 +6,7 @@ import { syncInvoicesForPayment } from '../services/invoiceStatus.js';
 import { currencyMismatchSql } from '../services/receivables.js';
 import { listBody } from '../services/pagination.js';
 import { searchClause } from '../services/search.js';
+import { carrierName } from '../services/carriers.js';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import { allows } from '../middleware/auth.js';
 import { pageRequest } from '../services/pagination.js';
@@ -152,6 +153,19 @@ paymentsRouter.get('/tracker/export', (req: AuthedRequest, res) => {
     { header: 'ETD', value: (r) => join(r, (s) => s.etd) },
     { header: 'ETA', value: (r) => join(r, (s) => s.eta) },
     { header: 'Documents', value: (r) => join(r, (s) => [s.docs_status, s.docs_method].filter(Boolean).join(' - ')) },
+    /*
+     * Where the box is tracked, beside the sea leg it belongs to — the
+     * download has to hold what the table above it holds.
+     *
+     * Two columns where the screen has one cell, which is the file saying
+     * more rather than less: the cell is a link whose text is the line's
+     * name, and a spreadsheet has no link to click — so the **name** is what
+     * is read and the **address** is what is pasted. The address is
+     * `trackingFor`'s own, so the file cannot point somewhere the page does
+     * not; a stored line with no verified page writes its name and no link.
+     */
+    { header: 'Shipping line', value: (r) => join(r, (s) => carrierName(s.carrier)) },
+    { header: 'Tracking link', value: (r) => join(r, (s) => s.tracking?.href ?? '') },
   ] : [];
   const cols: Column<TrackerRow>[] = [
     { header: 'CI No', value: (r) => r.number },
