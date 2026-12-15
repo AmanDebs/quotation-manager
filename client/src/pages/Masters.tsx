@@ -196,22 +196,12 @@ export default function MastersPage() {
     path: 'machines',
     title: 'Machines',
     singular: 'Machine',
-    blurb: 'The production lines — what runs where, how many shifts a day it runs, and what a colour change costs on it.',
+    blurb: 'The machines — what runs where.',
     columns: [
       { key: 'name', label: 'Name', render: (r) => <span className="font-medium">{r.name}</span> },
       { key: 'code', label: 'Code', render: (r) => dash(r.code) },
       { key: 'location_id', label: 'Plant', render: (r) => (r.location_id ? byId.get(r.location_id) ?? '—' : '—') },
       { key: 'type', label: 'Type', render: (r) => <span className="capitalize">{r.type}</span> },
-      { key: 'shifts_per_day', label: 'Shifts/day', render: (r) => (
-        // Nought is a line deliberately stopped, which is a different thing
-        // from one nobody has set — so it is said rather than dashed out.
-        r.shifts_per_day === 0
-          ? <span className="text-amber-700" title="Not running — no work is planned onto this line">0 — not running</span>
-          : <span className="tabular-nums">{r.shifts_per_day ?? 2}</span>
-      ) },
-      { key: 'changeover_mins', label: 'Changeover', render: (r) => (
-        r.changeover_mins ? <span className="tabular-nums">{r.changeover_mins} min</span> : dash('')
-      ) },
     ],
     fields: [
       { key: 'name', label: 'Name *', wide: true },
@@ -223,12 +213,9 @@ export default function MastersPage() {
         options: locationRows.map((l) => ({ value: l.id, label: l.name })),
       },
       { key: 'type', label: 'Type', type: 'select', options: MACHINE_TYPES },
-      { key: 'shifts_per_day', label: 'Shifts per day', type: 'number' },
-      { key: 'changeover_mins', label: 'Changeover (minutes)', type: 'number' },
       { key: 'notes', label: 'Notes', type: 'textarea', wide: true },
     ],
-    empty: { name: '', code: '', location_id: null, type: 'moulding',
-             shifts_per_day: 2, changeover_mins: 0, notes: '', active: 1 },
+    empty: { name: '', code: '', location_id: null, type: 'moulding', notes: '', active: 1 },
   };
 
   /*

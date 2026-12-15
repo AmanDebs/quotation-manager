@@ -2,21 +2,20 @@ import './helpers/scratch.js';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { db } from '../src/db/connection.js';
-import {
-  SHIFTS, SHIFT_KEYS, shiftHours, normaliseShift, isKnownShift,
-  shutdownDates, productionLines,
-} from '../src/services/shifts.js';
-import { measuredShiftRates, shiftRates, outputRates } from '../src/services/outputRate.js';
+import { normaliseShift, shutdownDates } from '../src/services/shifts.js';
 import { layOutQueue, type QueueJob } from '../src/services/jobPlan.js';
 import { makeCustomer } from './helpers/factory.js';
 
 /**
- * Lines, shifts and the days the plant does not run.
+ * How a shift is spelled, and the days the plant does not run.
  *
- * Almost every case here is about something **not** moving: the shift rate
- * must not be read as a day rate, a line nobody edited must behave as it did,
- * and an empty shut-down list must leave every date the scheduler produces
- * exactly where it was — which is what makes this safe to land on a live book.
+ * What survived the shift planner's removal on 2026-12-15: the lines, the
+ * per-shift capacity and the rate measured over one went with it, and these
+ * two stayed because the output dialog and the **day** planner read them.
+ *
+ * Almost every case is about something **not** moving — above all that an
+ * empty shut-down list leaves every date the scheduler produces exactly where
+ * it was, which is what makes the calendar safe on a live book.
  */
 
 const customerId = makeCustomer();
@@ -52,139 +51,18 @@ const job = (o: Partial<QueueJob> & { id: number; pieces: number }): QueueJob =>
 
 const RATE = new Map([[1, { product_id: 1, pcs_per_day: 1000, source: 'measured' as const, days: 5, last_run: '2026-11-01' }]]);
 
-describe('the shift vocabulary', () => {
-  test('is the two shifts this plant runs, of twelve hours', () => {
-    // The brief named A/B/C; the client's own COA reads `05032026A+B`, and
-    // their answer when asked was two. The paper won.
-    assert.deepEqual(SHIFT_KEYS, ['A', 'B']);
-    assert.equal(SHIFTS.every((s) => s.hours === 12), true);
-    assert.equal(shiftHours('A'), 12);
-  });
-
+describe('how a shift is spelled', () => {
   test('reads a stored value back however it was typed', () => {
     assert.equal(normaliseShift(' a '), 'A');
-    assert.equal(normaliseShift('B'), 'B');
-    assert.equal(normaliseShift(null), '');
+    assert.equal(normaliseShift('b'), 'B');
+    assert.equal(normaliseShift(undefined), '');
   });
 
+  // The `unitOptions` rule: a record is not corrected by a release that stops
+  // offering its value. Every entry on file predates the picker.
   test('and keeps one this build does not offer, rather than refusing it', () => {
-    // `unitOptions`' rule: every entry on file was typed by hand, and a record
-    // is not corrected by a release that stops offering its value.
+    assert.equal(normaliseShift('night'), 'NIGHT');
     assert.equal(normaliseShift('C'), 'C');
-    assert.equal(isKnownShift('C'), false);
-    assert.equal(isKnownShift('a'), true);
-  });
-});
-
-describe('a line is a machine', () => {
-  test('and carries the shifts and changeover that make it one to plan into', () => {
-    db.prepare(
-      `INSERT INTO machines (name, code, type, shifts_per_day, changeover_mins)
-       VALUES ('Line 1', 'L1', 'moulding', 2, 45)`
-    ).run();
-    const line = productionLines().find((l) => l.name === 'Line 1');
-    assert.ok(line);
-    assert.equal(line.shifts_per_day, 2);
-    assert.equal(line.changeover_mins, 45);
-    // Derived, never stored: a column would be a figure able to disagree with
-    // the two it is the product of.
-    assert.equal(line.hours_per_day, 24);
-  });
-
-  test('a line nobody has edited runs two shifts, as the plant already does', () => {
-    db.prepare(`INSERT INTO machines (name, type) VALUES ('Line Default', 'moulding')`).run();
-    const line = productionLines().find((l) => l.name === 'Line Default');
-    assert.equal(line?.shifts_per_day, 2);
-    assert.equal(line?.changeover_mins, 0);
-  });
-
-  test('a line set to no shifts is not running, and is not defaulted back', () => {
-    // Reading nought as the default two would plan work onto a line somebody
-    // deliberately stopped.
-    db.prepare(`INSERT INTO machines (name, type, shifts_per_day) VALUES ('Line Down', 'moulding', 0)`).run();
-    const line = productionLines().find((l) => l.name === 'Line Down');
-    assert.equal(line?.shifts_per_day, 0);
-    assert.equal(line?.hours_per_day, 0);
-  });
-
-  test('a retired line is not offered', () => {
-    db.prepare(`INSERT INTO machines (name, type, active) VALUES ('Line Gone', 'moulding', 0)`).run();
-    assert.equal(productionLines().some((l) => l.name === 'Line Gone'), false);
-  });
-});
-
-describe('the rate measured per shift', () => {
-  test('is the typical shift, not the typical day', () => {
-    // Two shifts of 20,000 on each of three days: the day rate is 40,000 and
-    // the shift rate is 20,000. Reading one as the other is what halves or
-    // doubles every duration, which is why they are two functions.
-    const p = makeProduct('Twin Shift Preform', null);
-    const j = makeJob(p, 'WO/SH-1');
-    for (const d of ['2026-11-01', '2026-11-02', '2026-11-03']) {
-      book(j, d, 'A', 20000);
-      book(j, d, 'B', 20000);
-    }
-    assert.equal(measuredShiftRates([p]).get(p)?.pcs_per_day, 20000);
-    assert.equal(outputRates([p]).get(p)?.pcs_per_day, 40000);
-  });
-
-  test('counts a shift that produced nothing good as a zero', () => {
-    // The rate is in good pieces, so dropping a bad shift would raise the
-    // figure on exactly the evidence that should lower it.
-    const p = makeProduct('Bad Shift Cap', null);
-    const j = makeJob(p, 'WO/SH-2');
-    book(j, '2026-11-01', 'A', 10000);
-    book(j, '2026-11-01', 'B', 0);
-    book(j, '2026-11-02', 'A', 10000);
-    book(j, '2026-11-02', 'B', 0);
-    // Four shifts: 0, 0, 10000, 10000 — the median of which is 5,000.
-    assert.equal(measuredShiftRates([p]).get(p)?.pcs_per_day, 5000);
-  });
-
-  test('a product nobody has run has no shift rate, never zero', () => {
-    const p = makeProduct('Never Run', null);
-    assert.equal(measuredShiftRates([p]).get(p), undefined);
-    assert.equal(shiftRates([p]).get(p), undefined);
-  });
-
-  test('an entry carrying no shift is its own shift rather than being dropped', () => {
-    // Every row booked before the vocabulary existed reads ''. Folding those
-    // into a named shift would invent a fact; dropping them would throw away
-    // most of the book.
-    const p = makeProduct('Legacy Entries', null);
-    const j = makeJob(p, 'WO/SH-3');
-    book(j, '2026-11-01', '', 30000);
-    book(j, '2026-11-02', '', 30000);
-    assert.equal(measuredShiftRates([p]).get(p)?.days, 2);
-    assert.equal(measuredShiftRates([p]).get(p)?.pcs_per_day, 30000);
-  });
-});
-
-describe('a typed rate is a day rate, divided by the shifts the line runs', () => {
-  test('so there is no second column to disagree with the first', () => {
-    const p = makeProduct('Stated Preform', 60000);
-    assert.equal(shiftRates([p], 2).get(p)?.pcs_per_day, 30000);
-    assert.equal(shiftRates([p], 1).get(p)?.pcs_per_day, 60000);
-    assert.equal(shiftRates([p], 3).get(p)?.pcs_per_day, 20000);
-    assert.equal(shiftRates([p], 2).get(p)?.source, 'stated');
-  });
-
-  test('and the measurement it overrides rides along to be read against it', () => {
-    const p = makeProduct('Overridden Cap', 100000);
-    const j = makeJob(p, 'WO/SH-4');
-    book(j, '2026-11-01', 'A', 12000);
-    book(j, '2026-11-02', 'A', 12000);
-    const r = shiftRates([p], 2).get(p);
-    assert.equal(r?.source, 'stated');
-    assert.equal(r?.pcs_per_day, 50000);
-    assert.equal(r?.measured?.pcs_per_day, 12000);
-  });
-
-  test('a line set to no shifts never divides by zero', () => {
-    // Whether such a line takes work at all is the scheduler's decision, not
-    // this function's — so it floors at one rather than answering infinity.
-    const p = makeProduct('Floored Cap', 40000);
-    assert.equal(shiftRates([p], 0).get(p)?.pcs_per_day, 40000);
   });
 });
 

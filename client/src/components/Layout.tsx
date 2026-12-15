@@ -102,7 +102,6 @@ const NAV: { heading: string; items: NavItem[] }[] = [
        * has, so it drew an empty 16px square beside a repeated label. See
        * `icons.tsx` for why the type did not refuse it.
        */
-      { to: '/shift-plan', label: 'Shift Plan', icon: 'clock', needs: 'work_order' },
       // The whole of quality in one entry: the queue of what is made and not
       // yet certified (which is what it opens on), the certificate register,
       // and the inspection history. Labelled *COA* from 2026-10-22 until
