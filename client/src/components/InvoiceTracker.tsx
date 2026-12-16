@@ -5,7 +5,7 @@ import { api } from '../api/client';
 import type { TrackerRow, TrackerShipment, TrackerSummary, Customer } from '../types';
 import { Card, Select, Input, Field, Button, Modal, EmptyState, ErrorText, Pagination, DownloadButton, TH_CLASS, CAPTION_CLASS } from '../components/ui';
 import { CarrierPicker } from '../components/CarrierPicker';
-import { useCarriers } from '../lib/useCarriers';
+import { useCarriers, suggestCarrier } from '../lib/useCarriers';
 import { fmtDate, fmtMoney } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
 import { usePagedList, PAGE_SIZE } from '../lib/usePagedList';
@@ -166,6 +166,33 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
   const setShip = (i: number, patch: Partial<TrackerShipment>) =>
     setShips((list) => list.map((s, j) => (j === i ? { ...s, ...patch } : s)));
 
+  /*
+   * The container number suggests a line, exactly as it does on the dispatch
+   * form — `useCarriers`' own comment has named both forms since it was
+   * written, and only one of them took the suggestion.
+   *
+   * **It fills a blank picker and never overrides a pick**, and it fires on
+   * typing rather than on opening. Suggesting on open would stage a carrier
+   * nobody chose onto every trip recorded before these columns existed: open
+   * the dialog to fix a due date, press Save, and a line you never picked is
+   * written — the quiet write `HeaderCharges` records refusing. Typing the
+   * container here is the ordinary case anyway, not the rare one: a lorry
+   * regularly leaves before its paperwork, which is why `invoice_id` is
+   * nullable, so the BL, container, dates and line are filled in together
+   * from this dialog.
+   *
+   * **Per trip**, which is the one thing this adds over the dispatch form's
+   * single block: a row carries a block per container, and a suggestion that
+   * read the dialog's state rather than the trip's would fill trip 2 from
+   * trip 1's answer.
+   */
+  const setContainer = (i: number, container_no: string) => {
+    const suggested = (ships[i]?.carrier ?? '').trim()
+      ? ''
+      : suggestCarrier(carriers, container_no);
+    setShip(i, suggested ? { container_no, carrier: suggested } : { container_no });
+  };
+
   const save = async () => {
     setSaving(true);
     setError('');
@@ -210,7 +237,7 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
           )}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="BL No."><Input value={s.bl_no} onChange={(e) => setShip(i, { bl_no: e.target.value })} /></Field>
-            <Field label="Container No."><Input value={s.container_no} onChange={(e) => setShip(i, { container_no: e.target.value })} /></Field>
+            <Field label="Container No."><Input value={s.container_no} onChange={(e) => setContainer(i, e.target.value)} /></Field>
             <Field label="ETD"><Input type="date" value={s.etd} onChange={(e) => setShip(i, { etd: e.target.value })} /></Field>
             <Field label="ETA"><Input type="date" value={s.eta} onChange={(e) => setShip(i, { eta: e.target.value })} /></Field>
             <Field label="Documents">
@@ -229,11 +256,14 @@ function EditModal({ row, canDispatch, canInvoice, onClose }: {
             </Field>
             <Field label="Documents date"><Input type="date" value={s.docs_date} onChange={(e) => setShip(i, { docs_date: e.target.value })} /></Field>
             {/*
-              The shipping line, picked rather than derived from the container
-              prefix — that prefix names the owner of the box, and on this
-              book half of them are a leasing company's. Beside it the pasted
-              link, which wins over the list and is the only answer for a
-              forwarder's house bill or an air waybill.
+              The shipping line is **stored**, never derived: the container
+              prefix names the owner of the box, and on this book half of them
+              are a leasing company's, so a derived line would be wrong about
+              half the time and a link to the wrong carrier comes back *not
+              found*. The prefix only ever **suggests** into a blank picker
+              (`setContainer` above). Beside it the pasted link, which wins
+              over the list and is the only answer for a forwarder's house
+              bill or an air waybill.
             */}
             <Field label="Shipping line">
               <CarrierPicker carriers={carriers} value={s.carrier} onChange={(carrier) => setShip(i, { carrier })} />
