@@ -28,6 +28,7 @@ import PackingListsPage from './pages/PackingLists';
 import PackingListFormPage from './pages/PackingListForm';
 import FollowupsPage from './pages/Followups';
 import ProductPlanningPage from './pages/ProductPlanning';
+import DailyProductionPage from './pages/DailyProduction';
 import WorkOrdersPage from './pages/WorkOrders';
 import WorkOrderDetailPage from './pages/WorkOrderDetail';
 import QcCheckFormPage from './pages/QcCheckForm';
@@ -223,6 +224,8 @@ export const routes: RouteObject[] = [
       { path: '/followups', element: <Needs fn="followup"><FollowupsPage /></Needs> },
       { path: '/payments', element: <Needs fn="payment"><PaymentsPage /></Needs> },
       { path: '/product-planning', element: <Needs fn="order"><ProductPlanningPage /></Needs> },
+      // Recording a shift is the floor's own act, which is the cell it is on.
+      { path: '/daily-production', element: <Needs fn="output"><DailyProductionPage /></Needs> },
       { path: '/work-orders', element: <Needs fn="work_order"><WorkOrdersPage /></Needs> },
       { path: '/work-orders/:id', element: <Needs fn="work_order"><WorkOrderDetailPage /></Needs> },
       /*

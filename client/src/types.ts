@@ -1803,6 +1803,13 @@ export interface FgRow {
   product_id: number; product_name: string; color: string;
   location_id: number | null; location_name: string | null;
   made: number;
+  /**
+   * Made and not yet committed to a customer (2026-12-15) — a daily production
+   * lot's good quantity less what its allocations gave out. Beside `made`, not
+   * inside it: an allocation *is* a shift entry, so it is already counted
+   * there and what is left is counted here, once.
+   */
+  unallocated: number;
   /** Bought in and received against a purchase naming this product (2026-12-08). */
   bought: number;
   dispatched: number; returned: number; adjusted: number; on_hand: number;
@@ -2304,6 +2311,8 @@ export interface PlanSummary {
   made: number;
   pending: number;
   unplanned: number;
+  /** Good production no work order has been given yet (2026-12-15). */
+  unallocated: number;
   no_rate: number;
 }
 
@@ -2311,3 +2320,79 @@ export interface ProductPlanResponse {
   rows: ProductPlan[];
   summary: PlanSummary;
 }
+
+/* ------------------------------------------------- daily production */
+
+/**
+ * One shift's output of one product in one colour (2026-12-15).
+ *
+ * `good`, `allocated` and `unallocated` are all **derived on the server** and
+ * never stored, so a figure here can never disagree with the record that
+ * produced it. An allocation is an ordinary shift entry naming this lot —
+ * which is what keeps every other figure in the app correct for free.
+ */
+export interface ProductionLot {
+  id: number;
+  date: string;
+  shift: string;
+  product_id: number;
+  product_name: string;
+  color: string;
+  location_id: number | null;
+  location_name: string;
+  qty_produced: number;
+  qty_rejected: number;
+  /** Produced less rejected. */
+  good: number;
+  allocated: number;
+  /** Good less allocated — made and committed to nobody yet. */
+  unallocated: number;
+  remarks: string;
+  created_by_name: string;
+  created_at: string;
+  allocations?: LotAllocation[];
+}
+
+export interface LotAllocation {
+  id: number;
+  work_order_id: number;
+  work_order_number: string;
+  order_id: number;
+  order_number: string;
+  customer_name: string;
+  qty: number;
+}
+
+/** A pending job this lot's goods may go to, as the picker reads it. */
+export interface EligibleJob {
+  work_order_id: number;
+  work_order_number: string;
+  order_id: number;
+  order_number: string;
+  order_date: string;
+  customer_name: string;
+  ordered: number;
+  made: number;
+  remaining: number;
+  /** What this lot has already given it, which the box opens on. */
+  allocated: number;
+  /**
+   * Why this job takes nothing new, as the clause to print — `null` where it
+   * is open. Only ever set on a row this lot has already allocated to: the
+   * server offers no other closed job, so the row is there to be read and
+   * cleared rather than raised, and its ceiling is what it already holds.
+   */
+  closed: string | null;
+}
+
+export interface ProductionLotSummary {
+  lots: number;
+  produced: number;
+  rejected: number;
+  good: number;
+  allocated: number;
+  unallocated: number;
+}
+
+/** The shifts this build offers, sent with the answer rather than copied here. */
+export interface ShiftDef { key: string; label: string }

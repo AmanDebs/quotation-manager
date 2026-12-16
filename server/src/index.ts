@@ -25,6 +25,7 @@ import { enquiriesRouter } from './routes/enquiries.js';
 import { quotationsRouter } from './routes/quotations.js';
 import { ordersRouter } from './routes/orders.js';
 import { workOrdersRouter } from './routes/workOrders.js';
+import { productionLotsRouter } from './routes/productionLots.js';
 import { purchaseOrdersRouter } from './routes/purchaseOrders.js';
 import { stockRouter } from './routes/stock.js';
 import { despatchesRouter } from './routes/despatches.js';
@@ -109,6 +110,10 @@ app.use('/api/orders', requireAuth, requireFunction('order'), ordersRouter);
  * `work_order` themselves, so nothing is opened by removing it.
  */
 app.use('/api/work-orders', requireAuth, workOrdersRouter);
+// Daily production: mounted on requireAuth alone, every route naming its own
+// `output` cell -- the routes/workOrders.ts lesson about a mount that is too
+// specific pre-empting a route's own guard.
+app.use('/api/production-lots', requireAuth, productionLotsRouter);
 // The shift plan. Mounted on `requireAuth` alone with a guard per route: it
 // serves two cells — reading the board is `work_order: view`, planning a run
 // is `full` — and a mount runs before the router, so an exception inside one

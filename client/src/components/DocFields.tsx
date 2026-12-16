@@ -462,21 +462,24 @@ export function PortOfLoadingInput({
 }
 
 /**
- * The shifts the plant runs (2026-11-24).
+ * The shifts the plant runs (2026-11-24; **Morning / Evening / Night** since
+ * 2026-12-15, when Daily Production was asked for in those words).
  *
- * **Two, A and B** — the client's own answer when asked, and what their own
- * certificate already reads (*05032026A+B*). The brief named A/B/C; the paper
- * named two.
+ * It was A and B — their own certificate reads *05032026A+B* — and **nothing
+ * on file was rewritten**, on their answer when asked: `normaliseShift` keeps
+ * a value this build no longer offers, so every entry already booked as `A` or
+ * `B` goes on reading `A` or `B` and the registers list both.
  *
  * Compiled in, like `DESK_NAMES` and the INCO and payment-terms lists beside
  * it: a picker's vocabulary lives where the picker is. The server keeps the
- * same two in `services/shifts.ts`, which is where the **hours** live — the
- * client has no use for those, so there is no second copy of anything that
- * decides a figure.
+ * same three in `services/shifts.ts` and serves them to the Daily Production
+ * form, which is the one picker that must not be able to offer a shift the
+ * allocation guard cannot match.
  */
 export const SHIFTS = [
-  { value: 'A', label: 'Shift A' },
-  { value: 'B', label: 'Shift B' },
+  { value: 'MORNING', label: 'Morning' },
+  { value: 'EVENING', label: 'Evening' },
+  { value: 'NIGHT', label: 'Night' },
 ] as const;
 
 /**

@@ -72,6 +72,14 @@ export interface FgRow {
   location_id: number | null;
   location_name: string | null;
   made: number;
+  /**
+   * Made and **not yet committed to a customer** — the good quantity of a
+   * daily production lot less what its allocations have given out
+   * (2026-12-15). Beside `made` rather than inside it, and there is no double
+   * count: an allocation *is* a `production_entries` row, so it is already in
+   * `made`, and what is left is here. A lot allocated in full adds nothing.
+   */
+  unallocated: number;
   /** Bought in and received, from a purchase line naming this product. */
   bought: number;
   dispatched: number;
@@ -101,11 +109,11 @@ function piecesOf(it: { qty: number | null; unit: string; total_pcs: number | nu
 const key = (productId: number, locationId: number | null) => `${productId}|${locationId ?? 'x'}`;
 
 export function finishedGoods(opts: { locationId?: number | null; productId?: number | null } = {}): FgReport {
-  type Acc = { made: number; bought: number; dispatched: number; returned: number; adjusted: number };
+  type Acc = { made: number; unallocated: number; bought: number; dispatched: number; returned: number; adjusted: number };
   const acc = new Map<string, Acc & { product_id: number; location_id: number | null }>();
   const at = (productId: number, locationId: number | null) => {
     const k = key(productId, locationId);
-    if (!acc.has(k)) acc.set(k, { product_id: productId, location_id: locationId, made: 0, bought: 0, dispatched: 0, returned: 0, adjusted: 0 });
+    if (!acc.has(k)) acc.set(k, { product_id: productId, location_id: locationId, made: 0, unallocated: 0, bought: 0, dispatched: 0, returned: 0, adjusted: 0 });
     return acc.get(k)!;
   };
   const unplaced = { dispatched: 0, returned: 0 };
@@ -118,6 +126,32 @@ export function finishedGoods(opts: { locationId?: number | null; productId?: nu
       GROUP BY w.product_id, w.location_id`
   ).all() as { product_id: number; location_id: number | null; qty: number }[]) {
     at(r.product_id, r.location_id).made += Number(r.qty);
+  }
+
+  /*
+   * Made and not yet allocated (2026-12-15): a daily production lot's good
+   * quantity, less what its allocations have handed out.
+   *
+   * **No double count, by construction.** An allocation is written as a
+   * `production_entries` row, so it is already in `made` above; what is left
+   * over is what is physically on the shelf and committed to nobody. A lot
+   * allocated in full contributes exactly nothing here, which is what the
+   * subtraction says and what a case asserts.
+   *
+   * Floored, as every subtraction in this file is: the guards make an
+   * over-allocation impossible, and a negative "uncommitted" would be a
+   * figure true of nothing.
+   */
+  for (const r of db.prepare(
+    `SELECT l.product_id, l.location_id,
+            l.qty_produced - l.qty_rejected
+              - COALESCE((SELECT SUM(e.qty_ok) FROM production_entries e
+                           WHERE e.lot_id = l.id), 0) AS qty
+       FROM production_lots l`
+  ).all() as { product_id: number; location_id: number | null; qty: number }[]) {
+    const left = Number(r.qty) || 0;
+    if (left <= 0) continue;
+    at(r.product_id, r.location_id).unallocated += left;
   }
 
   /*
@@ -219,11 +253,12 @@ export function finishedGoods(opts: { locationId?: number | null; productId?: nu
       location_id: a.location_id,
       location_name: a.location_id == null ? null : (locations.get(a.location_id) ?? null),
       made: round2(a.made),
+      unallocated: round2(a.unallocated),
       bought: round2(a.bought),
       dispatched: round2(a.dispatched),
       returned: round2(a.returned),
       adjusted: round2(a.adjusted),
-      on_hand: round2(a.made + a.bought - a.dispatched + a.returned + a.adjusted),
+      on_hand: round2(a.made + a.unallocated + a.bought - a.dispatched + a.returned + a.adjusted),
     }))
     .sort((x, y) => x.product_name.localeCompare(y.product_name)
       || (x.location_name ?? '~').localeCompare(y.location_name ?? '~'));

@@ -3,9 +3,10 @@ import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import type { ProductPlanResponse, ProductPlan, ColourPlan } from '../types';
-import { PageHeader, Card, Input, EmptyState, ExportTabs, TH_CLASS, CAPTION_CLASS, BAND_CLASS } from '../components/ui';
+import { PageHeader, Card, Button, Input, EmptyState, ExportTabs, TH_CLASS, CAPTION_CLASS, BAND_CLASS } from '../components/ui';
 import { fmtQty, fmtDate } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
+import { useCan } from '../App';
 
 /**
  * Product-wise production planning (2026-11-24, the client asking for a
@@ -62,6 +63,7 @@ function RateCell({ row }: { row: ProductPlan }) {
 }
 
 export default function ProductPlanningPage() {
+  const can = useCan();
   const [exportFilter, setExportFilter] = useUrlFilter('export');
   const [q, setQ] = useUrlFilter('q');
   const [openProducts, setOpenProducts] = useState<Set<string>>(() => new Set());
@@ -103,11 +105,23 @@ export default function ProductPlanningPage() {
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
+        {/*
+          Asked for *"alongside Export and Domestic"* (2026-12-15). Drawn only
+          where the save would be allowed — recording a shift is `output:
+          full`, and a button that can only ever produce a 403 is the dead
+          control this codebase keeps refusing. Sales and Logistics read this
+          page on `order: view` and hold no `output` at all.
+        */}
+        {can('output', 'full') && (
+          <Link to="/daily-production" className="ml-auto">
+            <Button>Daily Production</Button>
+          </Link>
+        )}
       </div>
 
       {s && (
         <Card title="The book as it stands">
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-7">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-8">
             {([
               ['Products', fmtQty(s.products)],
               ['Colours', fmtQty(s.colours)],
@@ -127,6 +141,17 @@ export default function ProductPlanningPage() {
               <div className={CAPTION_CLASS}>Not instructed</div>
               <div className={`text-sm font-semibold ${s.unplanned > 0 ? 'text-amber-700' : 'text-slate-300'}`}>
                 {fmtQty(s.unplanned)}
+              </div>
+            </div>
+            <div>
+              {/* Made and committed to nobody (2026-12-15). It belongs to no
+                  work order by definition, so it is in no row of the table
+                  below — stated here because goods sitting unallocated are
+                  the one figure a planner would otherwise have to go to
+                  another page to find. */}
+              <div className={CAPTION_CLASS}>Unallocated</div>
+              <div className={`text-sm font-semibold ${s.unallocated > 0 ? 'text-amber-700' : 'text-slate-300'}`}>
+                {fmtQty(s.unallocated)}
               </div>
             </div>
           </div>

@@ -84,6 +84,7 @@ const NAV: { heading: string; items: NavItem[] }[] = [
       // offered to somebody the read would refuse is the form-offers-what-the-
       // API-refuses trap, and Production holds `order: view`.
       { to: '/product-planning', label: 'Product Planning', icon: 'clipboard', needs: 'order' },
+      { to: '/daily-production', label: 'Daily Production', icon: 'clock', needs: 'output' },
       { to: '/work-orders', label: 'Work Orders', icon: 'wrench', needs: 'work_order' },
       /*
        * The board the jobs are planned onto: date -> line -> shift.

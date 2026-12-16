@@ -1,19 +1,25 @@
 import { db } from '../db/connection.js';
 
 /**
- * How a shift is read back, and the days the plant does not run.
+ * Which shifts the plant runs, how one is read back, and the days it does not
+ * run at all.
  *
- * What is left of the shift vocabulary added on 2026-11-24 for the shift
- * planner, which was withdrawn on 2026-12-15. The hours, the capacity and
- * the per-line shift count went with it — nothing is planned into a shift
- * any more — and these two stayed because they have readers of their own:
- * **booking output** normalises what it stores, and the **day planner** on
- * the Work Orders page steps over a shut-down.
+ * The vocabulary arrived on 2026-11-24 for the shift planner, went with it on
+ * 2026-12-15, and comes back the same day for **Daily Production** — which
+ * records a shift's output and so has to name one. `shutdownDates` never left:
+ * the **day planner** on the Work Orders page steps over a shut day.
  *
- * The two shifts themselves (A and B, their own certificate's *Batch No:
- * 05032026A+B*) are now stated only where they are offered, in the output
- * dialog's picker. There is nothing left here to keep in step with it: this
- * file no longer decides what a shift *is*, only how one is spelled.
+ * **Morning / Evening / Night**, which is what the client asked for; it was
+ * A and B before, their own certificate's *Batch No: 05032026A+B*. Nothing on
+ * file was rewritten, on their answer when asked — `normaliseShift` keeps a
+ * value this build no longer offers, so every `A` and `B` already booked goes
+ * on reading `A` and `B` and the register's filter lists both.
+ *
+ * Compiled in rather than a master, deliberately: a shift is the **shape of
+ * the working day** rather than a list the desk adds to, and a table would be
+ * a screen, a guard and a migration for three rows. It is **sent to the client
+ * rather than copied onto it** (`/auth/me`'s own rule about the permission
+ * vocabulary), so a picker can never offer a shift the server does not know.
  */
 
 /**
@@ -27,6 +33,25 @@ import { db } from '../db/connection.js';
  * keeps one spelling in the book when several people are typing into it.
  */
 export const normaliseShift = (v: unknown): string => String(v ?? '').trim().toUpperCase();
+
+export interface Shift {
+  key: string;
+  label: string;
+}
+
+export const SHIFTS: readonly Shift[] = [
+  { key: 'MORNING', label: 'Morning' },
+  { key: 'EVENING', label: 'Evening' },
+  { key: 'NIGHT', label: 'Night' },
+] as const;
+
+export const SHIFT_KEYS: readonly string[] = SHIFTS.map((s) => s.key);
+
+/** What a stored shift reads as. One this build does not offer prints itself. */
+export const shiftLabel = (v: unknown): string => {
+  const key = normaliseShift(v);
+  return SHIFTS.find((s) => s.key === key)?.label ?? key;
+};
 
 
 /* ------------------------------------------------------------- the calendar */

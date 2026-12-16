@@ -41,6 +41,7 @@ const TABLES: Record<string, string> = {
   followups: 'followups',
   payments: 'payments',
   'work-orders': 'work_orders',
+  'production-lots': 'production_lots',
   despatches: 'despatches',
   'purchase-orders': 'purchase_orders',
   companies: 'companies',
@@ -62,7 +63,7 @@ const TABLES: Record<string, string> = {
  * its content. "The lines changed" is the honest amount to say here — the
  * lines themselves are on the document.
  */
-const ITEM_TABLES: Record<string, { table: string; fk: string }> = {
+const ITEM_TABLES: Record<string, { table: string; fk: string; order?: string }> = {
   quotations: { table: 'quotation_items', fk: 'quotation_id' },
   orders: { table: 'order_items', fk: 'order_id' },
   proformas: { table: 'pi_items', fk: 'pi_id' },
@@ -71,6 +72,16 @@ const ITEM_TABLES: Record<string, { table: string; fk: string }> = {
   'packing-lists': { table: 'packing_list_items', fk: 'packing_list_id' },
   'purchase-orders': { table: 'po_items', fk: 'po_id' },
   despatches: { table: 'despatch_items', fk: 'despatch_id' },
+  /*
+   * A lot's allocations live in `production_entries` — they *are* ordinary
+   * per-job rows — so without this an allocation would diff the lot against
+   * itself and report "no change" over the one act that matters on it.
+   *
+   * Its own order, because that table has **no `sort_order`**: every other
+   * child here is a document's line items and carries one. Found the hard way
+   * — the default killed the boot with *no such column: sort_order*.
+   */
+  'production-lots': { table: 'production_entries', fk: 'lot_id', order: 'work_order_id, id' },
 };
 
 /**
@@ -184,7 +195,7 @@ function snapshot(entity: string, id: number): Record<string, unknown> | undefin
   const child = ITEM_TABLES[entity];
   if (child) {
     const lines = db.prepare(
-      `SELECT * FROM ${child.table} WHERE ${child.fk} = ? ORDER BY sort_order, id`
+      `SELECT * FROM ${child.table} WHERE ${child.fk} = ? ORDER BY ${child.order ?? 'sort_order, id'}`
     ).all(id) as Record<string, unknown>[];
     // Without the id and the foreign key. Every save here deletes the lines and
     // reinserts them, so their ids are new each time even when nothing about
@@ -233,7 +244,24 @@ export function auditMiddleware(req: AuthedRequest, res: Response, next: NextFun
     };
   }
 
+  /*
+   * **A defect here loses an entry, never a document** — which is what this
+   * module says about itself at the top and was not quite true: `snapshot`
+   * reads the database, so a bad table or column threw out of a `finish`
+   * handler and took the **process** with it (measured, 2026-12-15: a child
+   * table with no `sort_order` killed a running server). The response has
+   * already gone by this point, so there is nobody left to tell; the honest
+   * answer is to lose the entry and say so in the log.
+   */
   res.on('finish', () => {
+    try {
+      recordFinish();
+    } catch (e) {
+      console.error('[audit] could not record this event:', e);
+    }
+  });
+
+  function recordFinish() {
     // Only a change that took. A 404 or a refused status transition is an
     // answer, not an event.
     if (res.statusCode < 200 || res.statusCode >= 300) return;
@@ -259,7 +287,7 @@ export function auditMiddleware(req: AuthedRequest, res: Response, next: NextFun
       label: labelOf(after ?? pending.before),
       changes,
     });
-  });
+  }
 
   next();
 }

@@ -441,6 +441,23 @@ addColumnIfMissing('production_entries', 'run_id',
 addColumnIfMissing('production_entries', 'downtime_mins', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('production_runs', 'status', "TEXT NOT NULL DEFAULT ''");
 db.exec('CREATE INDEX IF NOT EXISTS idx_entries_run ON production_entries(run_id)');
+/*
+ * The daily production lot an entry is an allocation of (2026-12-15).
+ *
+ * Nullable and NULL on every row already on file, so the shift book is
+ * untouched and booking output straight against a job goes on working exactly
+ * as it does -- which is still the quick path when there is only one job the
+ * goods could go to. `production_lots` itself is in `schema.sql`, which runs
+ * on every boot and creates it; only the back-link onto a table that already
+ * exists needs a migration.
+ *
+ * Its index is **here and not in `schema.sql`**, for the reason the one above
+ * it is: that file runs before any `addColumnIfMissing`, so indexing a column
+ * a migration has yet to add refuses to open the database at all.
+ */
+addColumnIfMissing('production_entries', 'lot_id',
+  'INTEGER REFERENCES production_lots(id) ON DELETE CASCADE');
+db.exec('CREATE INDEX IF NOT EXISTS idx_entries_lot ON production_entries(lot_id)');
 // Make or buy (2026-09-11). Default 1: every product on file was made here as far as the app knew.
 addColumnIfMissing('products', 'made_here', 'INTEGER NOT NULL DEFAULT 1');
 if (addColumnIfMissing('products', 'product_type', "TEXT NOT NULL DEFAULT 'other'")) {

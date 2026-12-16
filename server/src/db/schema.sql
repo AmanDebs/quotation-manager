@@ -1531,6 +1531,50 @@ CREATE INDEX IF NOT EXISTS idx_batches_work_order ON batches(work_order_id);
 -- database migrated from an earlier version does not have yet refuses to start
 -- the app at all. Measured -- it did, with "no such column: disposition".
 
+/*
+ * One shift's output of one product in one colour (2026-12-15, asked for as a
+ * "Daily Production" module on the Product Planning page).
+ *
+ * Until this, **all production was booked straight against one job** --
+ * `production_entries.work_order_id` is NOT NULL -- so the floor had to decide
+ * which customer a shift's goods belonged to before it could write the shift
+ * down, and there was no such thing as unallocated output. That is the
+ * make-to-stock gap `work_orders.order_id` names in its own comment above.
+ *
+ * A lot is what the line made. **Which customer gets it is a separate act**,
+ * and an allocation is written as an ordinary `production_entries` row
+ * carrying `lot_id` back to here -- which is what keeps the nineteen services
+ * that read the shift book through `work_order_id` correct without one of
+ * them being touched.
+ *
+ * **The good quantity is derived, never stored**: produced less rejected, the
+ * rule every figure in this app follows about a number it can work out. So is
+ * what is still unallocated -- the good quantity less the allocations -- which
+ * is why a lot's quantity can never be counted twice.
+ */
+CREATE TABLE IF NOT EXISTS production_lots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  date TEXT NOT NULL,
+  -- Morning / Evening / Night, and free text behind the list: an entry typed
+  -- before this build is kept as it stands. See services/shifts.ts.
+  shift TEXT NOT NULL DEFAULT '',
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  -- Matched exactly against the order line's colour when allocating, which is
+  -- why the form offers the colours actually on order rather than free text.
+  color TEXT NOT NULL DEFAULT '',
+  -- Nullable, as a job's is: plant came off the work order form on 2026-09-25,
+  -- so output with no plant lands in the same "not recorded" bucket.
+  location_id INTEGER REFERENCES locations(id),
+  -- Gross off the machine, and the scrap in it. Good = produced - rejected.
+  qty_produced REAL NOT NULL DEFAULT 0,
+  qty_rejected REAL NOT NULL DEFAULT 0,
+  remarks TEXT NOT NULL DEFAULT '',
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_lots_date ON production_lots(date);
+
 CREATE TABLE IF NOT EXISTS production_entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   work_order_id INTEGER NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
@@ -1550,6 +1594,19 @@ CREATE TABLE IF NOT EXISTS production_entries (
    * happened. The entry simply stops naming a run.
    */
   run_id INTEGER REFERENCES production_runs(id) ON DELETE SET NULL,
+  /*
+   * The daily production lot this row is an allocation of (2026-12-15), or
+   * NULL where output was booked straight against the job -- which is every
+   * entry before today and still the quick path when there is one job.
+   *
+   * **ON DELETE CASCADE, the opposite of `run_id` above**, and the difference
+   * is worth stating: a run was a *plan*, so deleting one must not delete what
+   * was made, where an allocation *is* that lot's goods. Deleting the lot
+   * takes its allocations with it and each job's made figure falls by exactly
+   * what it was given -- the rule services/production.ts already states about
+   * deleting a mis-keyed shift.
+   */
+  lot_id INTEGER REFERENCES production_lots(id) ON DELETE CASCADE,
   date TEXT NOT NULL,
   shift TEXT NOT NULL DEFAULT '',
   qty_ok REAL NOT NULL DEFAULT 0,

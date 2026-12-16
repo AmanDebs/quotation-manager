@@ -127,6 +127,16 @@ export interface PlanSummary {
   made: number;
   pending: number;
   unplanned: number;
+  /**
+   * Made and not yet committed to a customer — the daily production lots'
+   * good quantity less what their allocations gave out (2026-12-15).
+   *
+   * Beside the fold rather than inside it, and deliberately: it belongs to no
+   * work order, so it is in no row of the table below. Reported because goods
+   * sitting unallocated are the one figure a planner would otherwise have to
+   * go to another page to find.
+   */
+  unallocated: number;
   /** Products carrying pending work that have no output rate to plan by. */
   no_rate: number;
 }
@@ -311,6 +321,25 @@ export function productPlan(f: Filters = {}): ProductPlan[] {
 const dueOf = (line: OrderLine): string =>
   line.revised_date || line.promised_date || line.job_end || '';
 
+/**
+ * Good production that no work order has been given (2026-12-15).
+ *
+ * Read off the lots rather than the fold, because it belongs to **no** work
+ * order by definition — it is what was made and not yet committed. An
+ * allocation is a `production_entries` row, so what is allocated is already in
+ * `made` above and cannot be counted here as well.
+ */
+function unallocatedTotal(): number {
+  const row = db.prepare(
+    `SELECT COALESCE(SUM(MAX(0,
+       l.qty_produced - l.qty_rejected
+         - COALESCE((SELECT SUM(e.qty_ok) FROM production_entries e
+                      WHERE e.lot_id = l.id), 0))), 0) AS n
+       FROM production_lots l`
+  ).get() as { n: number };
+  return round2(Number(row.n) || 0);
+}
+
 /** Fold the whole plan into the figures the strip above the table states. */
 export function summarisePlan(plan: ProductPlan[]): PlanSummary {
   return {
@@ -321,6 +350,7 @@ export function summarisePlan(plan: ProductPlan[]): PlanSummary {
     made: round2(plan.reduce((sum, p) => sum + p.made, 0)),
     pending: round2(plan.reduce((sum, p) => sum + p.pending, 0)),
     unplanned: round2(plan.reduce((sum, p) => sum + p.unplanned, 0)),
+    unallocated: unallocatedTotal(),
     // Counted over products that actually owe something: a product with
     // nothing pending needs no rate, and counting it would send somebody to
     // type a figure that changes nothing.

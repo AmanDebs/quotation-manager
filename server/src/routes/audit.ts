@@ -62,6 +62,8 @@ const ENTITY_FN: Record<string, Fn> = {
   followups: 'followup',
   payments: 'payment',
   'work-orders': 'work_order',
+  // The daily production register — the same cell that owns the shift book.
+  'production-lots': 'output',
   despatches: 'dispatch',
   products: 'product',
   'purchase-orders': 'purchasing',
@@ -89,6 +91,12 @@ const OWNER_SQL: Record<string, string | null> = {
   'credit-notes': 'SELECT customer_id FROM credit_notes WHERE id = ?',
   // No customer of its own: the shed is nobody's. Refused unless the caller may read the whole log.
   'finished-goods': null,
+  /*
+   * A lot belongs to **no customer** — that is the whole point of it: goods
+   * are made first and allocated afterwards. So its history is group-wide,
+   * like a master's, rather than following an owner it may not have yet.
+   */
+  'production-lots': null,
   'packing-lists': 'SELECT customer_id FROM packing_lists WHERE id = ?',
   followups: 'SELECT customer_id FROM followups WHERE id = ?',
   payments: 'SELECT customer_id FROM payments WHERE id = ?',
