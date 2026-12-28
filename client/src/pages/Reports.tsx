@@ -8,7 +8,7 @@ import { api } from '../api/client';
 import type {
   ReportPivot, DispatchReport, DueReport, DueInvoice, DueColour,
   BookReport, BookDoc, PriceHistory, PriceSeries, PricePoint, Customer, Product,
-  CustomerActivity, ActivityBand,
+  CustomerActivity, ActivityBand, UnscheduledReport,
 } from '../types';
 import {
   PageHeader, Card, Select, Input, SegmentedTabs, ExportTabs, EmptyState, DownloadButton,
@@ -18,6 +18,7 @@ import {
 import { BLUE, BLUE_PALE } from './Dashboard';
 import { PivotTable, type PivotTableProps, type PivotSheet } from '../components/PivotTable';
 import { useCompanies } from '../components/CompanySelect';
+import UnscheduledOrders from '../components/UnscheduledOrders';
 import { useCan } from '../App';
 import { fmtMoney, fmtMoneyRound, fmtQty, fmtRate, rateBasis, fmtDate, fiscalYearRange, monthLabel, monthEnd, MONTHS } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
@@ -211,7 +212,7 @@ export default function ReportsPage() {
   const query = params.toString();
   const { data, isPending } = useQuery({
     queryKey: ['report', view, query],
-    queryFn: () => api.get<ReportPivot | DispatchReport | DueReport | BookReport | PriceHistory | CustomerActivity>(`/api/reports/${view}${query ? `?${query}` : ''}`),
+    queryFn: () => api.get<ReportPivot | UnscheduledReport | DispatchReport | DueReport | BookReport | PriceHistory | CustomerActivity>(`/api/reports/${view}${query ? `?${query}` : ''}`),
     // Without a product the price history has no question to answer, and
     // the route refuses it — so nothing is asked until one is picked.
     enabled: tabs.length > 0 && (view !== 'price-history' || !!product),
@@ -486,7 +487,7 @@ export default function ReportsPage() {
           listUrl={listUrl}
         />
       ) : (
-        <Pivot view={view} data={data as ReportPivot | DispatchReport} currencies={present} spoc={spoc} subtotals={!spoc && subtotals === '1'} listUrl={listUrl} />
+        <Pivot view={view} data={data as ReportPivot | UnscheduledReport | DispatchReport} currencies={present} spoc={spoc} subtotals={!spoc && subtotals === '1'} listUrl={listUrl} />
       )}
     </div>
   );
@@ -499,7 +500,7 @@ export default function ReportsPage() {
  */
 function Pivot({ view, data, currencies, spoc, subtotals, listUrl }: {
   view: Exclude<View, 'due'>;
-  data: ReportPivot | DispatchReport;
+  data: ReportPivot | UnscheduledReport | DispatchReport;
   /** Every currency on the sheet, biggest book first — one table each. */
   currencies: string[];
   /** One person's rows only; blank means everybody. */
@@ -551,11 +552,22 @@ function Pivot({ view, data, currencies, spoc, subtotals, listUrl }: {
       rowHref: (r) => customer(r.customer_id),
       cellHref: (r) => proformas(r.customer_id, 'in_production'),
       totalHref: (r) => proformas(r.customer_id, 'in_production'),
-      emptyMessage: 'Nothing booked with a production date. Set the Revised Production Date on a sales order and it appears here.',
+      emptyMessage: 'Nothing booked with a production date. Give an order one under Yet to be scheduled and it appears here.',
     }, "Each column is the sales order's revised production date (else its scheduled or promised one). A cell opens that customer's booked proformas.");
   }
   if (view === 'unscheduled') {
-    return sheets({
+    /*
+     * The orders behind *Confirmed – not scheduled*, under the pivot, each
+     * with a date box (2026-12-28). Narrowed by the **same SPOC filter** the
+     * sheet is, so the list and the figure above it describe one set; and the
+     * confirmed count is taken over those same rows, since that is what the
+     * card compares itself against.
+     */
+    const orders = (data as UnscheduledReport).orders ?? [];
+    const confirmed = picked.reduce((n, r) => n + (r.counts.confirmed ?? 0), 0);
+    return (
+      <div className="space-y-4">
+        {sheets({
       columns: [
         { key: 'confirmed', label: 'Confirmed – not scheduled', title: 'Order confirmed or advance received, or booked with no production date yet' },
         { key: 'pending', label: 'Pending', title: 'Sent to the buyer, not yet confirmed' },
@@ -565,7 +577,13 @@ function Pivot({ view, data, currencies, spoc, subtotals, listUrl }: {
       cellHref: (r, col) => proformas(r.customer_id, col === 'pending' ? 'sent' : 'order_confirmed,advance_received,in_production'),
       totalHref: (r) => proformas(r.customer_id, 'sent,order_confirmed,advance_received,in_production'),
       emptyMessage: 'Nothing waiting: every live proforma is either lapsed, booked with a date, or finished.',
-    }, 'Pending is a proforma with the buyer; Confirmed – not scheduled is one confirmed or paid against, or booked with no production date yet. Lapsed offers are not counted.');
+    }, 'Pending is a proforma with the buyer; Confirmed – not scheduled is one confirmed or paid against, or booked with no production date yet. Lapsed offers are not counted.')}
+        <UnscheduledOrders
+          orders={spoc ? orders.filter((o) => o.spoc === spoc) : orders}
+          confirmed={confirmed}
+        />
+      </div>
+    );
   }
   const d = data as DispatchReport;
   return sheets({

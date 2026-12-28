@@ -192,6 +192,63 @@ export function unscheduledReport(f: ReportFilter): Pivot {
   return buildPivot(cells, [...UNSCHEDULED_COLUMNS]);
 }
 
+/** One booked order waiting for a production date, with what it would take. */
+export interface UnscheduledOrder {
+  order_id: number;
+  number: string;
+  date: string;
+  customer_id: number;
+  customer_name: string;
+  spoc: string | null;
+  currency: string;
+  total: number;
+  lines: number;
+  /** Every job on the order, so the row can tell "none" from "all finished". */
+  jobs_total: number;
+  /** The ones a schedule press would actually date. */
+  jobs_plannable: number;
+}
+
+/**
+ * The orders behind the *Confirmed – not scheduled* column that can actually
+ * be scheduled (2026-12-28) — a booked order, open, with no production date.
+ *
+ * It reuses that column's **own** last branch rather than restating it, so the
+ * list and the figure above it can never come to describe different sets, and
+ * the same `scoped()` filter so it narrows with the sheet. It is deliberately
+ * a **subset** of that column: a proforma at `sent`, `order_confirmed` or
+ * `advance_received` has no order booked and therefore no job to date, which
+ * is why the card says how many of the figure it covers rather than letting
+ * the count read as the whole of it.
+ *
+ * An order with nothing plannable is **returned, not filtered out** — the
+ * `order.batches` rule, that a list silently missing what somebody is looking
+ * for reads as a fault where one saying why says what to do next. The two
+ * counts are what let the row say which of the two reasons it is.
+ *
+ * Not paged, like every sheet on this page: it is bounded by what is waiting
+ * rather than by how long the business has been trading, and it is a queue
+ * meant to empty.
+ */
+export function unscheduledOrders(f: ReportFilter): UnscheduledOrder[] {
+  const q = scoped(f, 'p', [
+    `p.status = 'in_production'`, OPEN_ORDER_SQL, `${PROD_DATE_SQL} = ''`,
+  ], []);
+  return db.prepare(
+    `SELECT o.id AS order_id, o.number, o.date, p.customer_id, c.name AS customer_name,
+            p.prepared_by AS spoc, p.currency, o.grand_total AS total,
+            (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id AND oi.is_charge = 0) AS lines,
+            (SELECT COUNT(*) FROM work_orders w WHERE w.order_id = o.id) AS jobs_total,
+            (SELECT COUNT(*) FROM work_orders w
+              WHERE w.order_id = o.id AND w.status NOT IN ('done', 'cancelled')) AS jobs_plannable
+       FROM proforma_invoices p
+       JOIN customers c ON c.id = p.customer_id
+       JOIN orders o ON o.id = p.order_id
+       ${q.where}
+      ORDER BY o.date, o.id`
+  ).all(...(q.params as never[])) as unknown as UnscheduledOrder[];
+}
+
 /**
  * Every `YYYY-MM` from `from` to `to`, inclusive, so an empty month still has
  * a column. It lives in `services/months.ts` since the order-book pivot wants

@@ -221,9 +221,37 @@ function openFrom(d: string, closed: Set<string>): string {
  * takes the days it takes. With nothing shut this is `start + days - 1`
  * exactly, which is what it has always been.
  */
-function runEnd(start: string, days: number, closed: Set<string>): string {
+export function runEnd(start: string, days: number, closed: Set<string>): string {
   let day = start;
   for (let left = days - 1; left > 0; left--) day = openFrom(addDaysIso(day, 1), closed);
+  return day;
+}
+
+/**
+ * The last day up to `d` the plant is actually open — `openFrom` walked the
+ * other way, and capped for its reason.
+ */
+export function openBefore(d: string, closed: Set<string>): string {
+  let day = addDaysIso(d, 0);
+  for (let i = 0; i < 366 && day && closed.has(day); i++) day = addDaysIso(day, -1);
+  return day;
+}
+
+/**
+ * Where a run of `days` **production** days has to begin to finish on `end` —
+ * `runEnd` read backwards, and the two are mirrors: `runEnd(runStart(e, n), n)`
+ * is `e` for any open `e`, which a case asserts.
+ *
+ * Exported for `services/orderSchedule.ts`, which schedules an order to a
+ * **finish** and works each job's start back from it. It lives here rather
+ * than there so there is one definition of *a production day* and of *a run of
+ * N of them*; two would come to disagree about the same shut-down list, which
+ * is the thing this codebase refuses. Like everything else in this file it
+ * takes the closed set as an argument, so the file stays pure.
+ */
+export function runStart(end: string, days: number, closed: Set<string>): string {
+  let day = openBefore(end, closed);
+  for (let left = days - 1; left > 0; left--) day = openBefore(addDaysIso(day, -1), closed);
   return day;
 }
 

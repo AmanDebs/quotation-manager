@@ -1045,3 +1045,129 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
     </div>
   );
 }
+
+/*
+ * A date cell that is quiet until somebody means to type, and the two class
+ * strings that give it its width.
+ *
+ * It lived in `pages/WorkOrders.tsx` until 2026-12-28, when the *Yet to be
+ * scheduled* report wanted the same control for the same reason — a list of a
+ * hundred waiting orders each drawing a date box is the 156-boxes complaint
+ * below in a new place. It is here rather than imported from that page because
+ * a component reading from a page is backwards, and because two copies of this
+ * is how the two would come to behave differently about the same keystroke.
+ */
+/*
+ * 108px, and the figure is measured rather than chosen (2026-10-15, the client:
+ * *"Reduce the width of these columns in work order"*). It was 120.
+ *
+ * **What has to fit is the date input, not the date.** The settled text
+ * `13/10/2026` needs 85px, but the box is the same width as the box the input
+ * occupies — which is the whole point of `DATE_BOX`, so a column does not jump
+ * as a cell opens — and a native `<input type="date">` has to hold
+ * `dd-mm-yyyy` *and* Chrome's own calendar glyph. Rendered at 88, 96, 104, 112
+ * and 120 and looked at: **at 88 the year is cut off and at 96 its last digit
+ * is**, 104 reads in full with the glyph clear of it, and 112 has slack. 108 is
+ * the floor plus four pixels, which is what the focus ring and a slightly
+ * different rendering want.
+ *
+ * Four columns at 12px each is 48 of the 556 these four were taking — a third
+ * of the whole table for four dates. The table is `w-full`, so at a width
+ * where it already fits the card that room goes to Item and Customer, which
+ * are the columns that were being clipped; where it does not, the card scrolls
+ * less.
+ */
+export const DATE_BOX = 'inline-flex h-[28px] w-[6.5rem] items-center px-2 tabular-nums';
+/*
+ * The native picker glyph at full strength is the loudest thing in the row.
+ *
+ * `[font-size:inherit]` is not decoration: `fieldClass` hard-codes `text-sm`
+ * on every `Input`, and two font-size utilities of equal specificity are
+ * settled by **stylesheet order**, not by which was written last — the trap
+ * `setsWidth()` exists for. An arbitrary *property* beats the scale outright,
+ * so the box takes the table's own size and the column can narrow with it.
+ */
+export const DATE_INPUT = 'w-[6.5rem] px-2 tabular-nums [font-size:inherit] [&::-webkit-calendar-picker-indicator]:opacity-40 [&::-webkit-calendar-picker-indicator]:hover:opacity-70';
+/**
+ * A date that is quiet until somebody means to type (2026-09-29, the client:
+ * *"Is there a better way to fill in dates in this, it is not looking
+ * beautiful"*).
+ *
+ * With 78 jobs unplanned the page drew **156 empty date boxes**, every one of
+ * them a grey `dd-mm-yyyy` placeholder shouting for attention it did not need.
+ * At rest a cell is now the date, or a faint dash where there is none, and the
+ * box appears on the click that means to change it — which is the shape the
+ * sales order book's own date cell took at the client's word, for exactly this
+ * reason. A filled date reads as a date rather than as a control.
+ *
+ * It closes again on blur **only when nothing was typed into it**: a pending
+ * edit stays open so the figure that is about to be saved is visible, and
+ * Escape puts an untouched cell back. Everything returns to text when the page
+ * is saved and the pending edits are cleared.
+ */
+export function DateCell({ value, editable, pending, open, onOpen, onClose, onChange, onStep, title, blank }: {
+  value: string;
+  editable: boolean;
+  pending: boolean;
+  open: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  onChange: (v: string) => void;
+  /** Move to the next date box on the page, or the one before it. */
+  onStep?: (by: 1 | -1) => void;
+  title?: string;
+  /**
+   * What an empty editable cell reads as. The em-dash is right on a grid of
+   * dates most of which are filled in; on a list of things **waiting** for one
+   * it says nothing can be done here, so a caller may ask for a word instead —
+   * the order book's own `— set` rule, that a blank reads as *set* where it
+   * can be filled in and as a plain dash where it cannot.
+   */
+  blank?: ReactNode;
+}) {
+  if (editable && open) {
+    return (
+      <Input
+        type="date"
+        autoFocus
+        className={`${DATE_INPUT} ${pending ? 'border-brand-400 bg-brand-50/60' : ''}`}
+        value={value}
+        title={title}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={() => { if (!pending) onClose(); }}
+        /*
+         * **Enter and Tab walk the page** (2026-11-16). Only one cell is ever
+         * a box — that is what keeps the table quiet — so without this every
+         * date is its own mouse trip, which on 65 unplanned jobs is 130 of
+         * them and is half of why nobody fills this in.
+         *
+         * Tab is taken over rather than left to the browser: the next cell's
+         * input does not exist in the DOM until `editing` points at it, so
+         * the browser's own focus move would land somewhere unrelated and
+         * leave the box behind it open.
+         */
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') { onClose(); return; }
+          if (!onStep) return;
+          if (e.key === 'Enter') { e.preventDefault(); onStep(1); return; }
+          if (e.key === 'Tab') { e.preventDefault(); onStep(e.shiftKey ? -1 : 1); }
+        }}
+      />
+    );
+  }
+  if (!editable) {
+    return value
+      ? <span className={DATE_BOX} title={title}>{fmtDate(value)}</span>
+      : <span className={`${DATE_BOX} text-slate-300`} title={title}>—</span>;
+  }
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      title={title}
+      className={`${DATE_BOX} rounded text-left transition-colors hover:bg-brand-50 hover:text-brand-700 focus:bg-brand-50 focus:outline-none ${pending ? 'font-medium text-brand-700' : ''}`}
+    >
+      {value ? fmtDate(value) : blank ?? <span className="text-slate-300">—</span>}
+    </button>
+  );
+}

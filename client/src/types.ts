@@ -1407,6 +1407,27 @@ export interface ReportPivotTotals { currency: string; cells: Record<string, num
 export interface ReportPivot { columns: string[]; rows: ReportPivotRow[]; totals: ReportPivotTotals[] }
 export interface DispatchReport extends ReportPivot { from: string; to: string }
 
+/**
+ * One booked order on *Yet to be scheduled* that can actually be given a date
+ * (2026-12-28). A **subset** of the *Confirmed – not scheduled* column: a
+ * proforma not yet booked has no order and so no job to date, which is why
+ * the card says how many of the figure it covers.
+ */
+export interface UnscheduledOrder {
+  order_id: number; number: string; date: string;
+  customer_id: number; customer_name: string; spoc: string; currency: string;
+  total: number; lines: number;
+  /** Every job on the order, so the row can tell "none" from "all finished". */
+  jobs_total: number;
+  /** The ones a schedule press would actually date. */
+  jobs_plannable: number;
+}
+/**
+ * `orders` is **optional** — the rule the dashboard's own keys follow, so a
+ * client ahead of its server reads as none rather than throwing.
+ */
+export interface UnscheduledReport extends ReportPivot { orders?: UnscheduledOrder[] }
+
 export type DueColour = 'red' | 'yellow' | 'green';
 export interface DueInvoice {
   id: number; number: string; date: string;

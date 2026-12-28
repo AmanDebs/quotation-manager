@@ -6,7 +6,8 @@ import { fiscalYearRange } from '../services/numbering.js';
 import type { Response } from 'express';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import {
-  plannedReport, unscheduledReport, dispatchReport, dueReport, dueFacet, DUE_FILTERABLE, bookReport,
+  plannedReport, unscheduledReport, unscheduledOrders, dispatchReport, dueReport, dueFacet,
+  DUE_FILTERABLE, bookReport,
   type ReportFilter, type Pivot, type PivotRow, type DueReport,
   type BookDoc, type BookGroupBy, type BookReport,
 } from '../services/reports.js';
@@ -234,8 +235,19 @@ reportsRouter.get('/planned', requirePermission('proforma'), (req: AuthedRequest
   res.json(plannedReport(filter(req, 'p.customer_id')));
 });
 
+/**
+ * The pivot, and beside it the orders on it that can actually be scheduled
+ * (2026-12-28). `orders` is an **extension of the same payload** rather than a
+ * route of its own: the list is a subset of one of the pivot's own columns and
+ * is drawn under it, so fetching the two separately would be two answers about
+ * one sheet that a filter change could leave out of step.
+ *
+ * The **export is deliberately untouched** — it is the pivot, and a second
+ * sheet of rows is not what a pivot file is for.
+ */
 reportsRouter.get('/unscheduled', requirePermission('proforma'), (req: AuthedRequest, res) => {
-  res.json(unscheduledReport(filter(req, 'p.customer_id')));
+  const f = filter(req, 'p.customer_id');
+  res.json({ ...unscheduledReport(f), orders: unscheduledOrders(f) });
 });
 
 reportsRouter.get('/dispatch', requirePermission('invoice'), (req: AuthedRequest, res) => {

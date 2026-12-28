@@ -18,6 +18,7 @@ import { scopeClause, canAccessCustomer, linkError, customerChangeError, raiseFo
 import { syncOrderStatus } from '../services/orderStatus.js';
 import { returnedQtyByLine } from '../services/creditNotes.js';
 import { syncOrderJobs } from '../services/orderJobs.js';
+import { scheduleJobs, scheduleError, scheduleOrder } from '../services/orderSchedule.js';
 import { notifyJobsRaised, notifyReleased } from '../services/handoffMail.js';
 import { resolveCompanyId } from '../services/companies.js';
 import { listBody, pageRequest } from '../services/pagination.js';
@@ -1235,6 +1236,53 @@ ordersRouter.patch('/:id/production-dates', (req: AuthedRequest, res) => {
   db.prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ?`).run(...(params as never[]), id);
   const row = db.prepare('SELECT id, number, promised_date, revised_date FROM orders WHERE id = ?').get(id);
   res.json(row);
+});
+
+/*
+ * Schedule a sales order to one date (2026-12-28).
+ *
+ * `{ date, release? }`. Every plannable job of the order is to be **finished**
+ * on that day, and each start is worked back from it by that job's own run —
+ * see `services/orderSchedule.ts` for why nothing is stored on the order
+ * itself and why the columns are routed rather than refused.
+ *
+ * **`order: full`, named explicitly rather than left to the mount**, which is
+ * the point worth reading twice. Reading *Yet to be scheduled* — the one
+ * screen this is pressed from — needs `proforma: view`, which is the Super
+ * Admin and **Sales**; writing a job date needs `work_order: full`, which is
+ * the Super Admin and **Production**, and Production holds `proforma: none`
+ * and cannot open the page at all. Gated on Work Orders the feature would be
+ * usable by exactly one account. So this is the sales desk committing the
+ * order to a date, the same shape as `/:id/dispatch-approval` above: a
+ * sales-desk act over work the floor then does. The client chose it knowing
+ * that (2026-12-28).
+ *
+ * Out of scope is **404, never 403**, so an id cannot be probed for.
+ */
+ordersRouter.post('/:id/schedule', requirePermission('order', 'full'), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const order = db.prepare('SELECT id, number, customer_id, status FROM orders WHERE id = ?').get(id) as
+    { id: number; number: string; customer_id: number; status: string } | undefined;
+  if (!order || !canAccessCustomer(req, Number(order.customer_id))) {
+    return res.status(404).json({ error: 'Sales order not found' });
+  }
+
+  const date = String(req.body?.date ?? '').trim();
+  // Release is the client's own answer (2026-12-28) and the day planner's
+  // default: a date saved without it leaves every row on the Work Orders grid
+  // still reading *Not planned*, which reads as a save that did nothing.
+  const release = req.body?.release !== false;
+
+  const jobs = scheduleJobs(id);
+  const err = scheduleError(order, date, jobs);
+  // **409** for the record not supporting the claim — an order with nothing
+  // left to plan — and **400** for a figure that is simply wrong, which here
+  // is only the date. Read off the date itself rather than off the sentence:
+  // a status code that matches the wording of a message is one a reworded
+  // message silently changes.
+  if (err) return res.status(/^\d{4}-\d{2}-\d{2}$/.test(date) ? 409 : 400).json({ error: err });
+
+  res.json(scheduleOrder(id, order, date, release));
 });
 
 /*
