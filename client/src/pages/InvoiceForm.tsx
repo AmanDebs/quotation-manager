@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
+import { useColourNames } from '../lib/useColourNames';
 import { useUser } from '../App';
 import type { Invoice, LineItem, TaxType, Settings, ColumnConfig, PackingListItem, Product } from '../types';
 import { Button, Input, Textarea, Select, Field, PageHeader, ErrorText, Card, StatusBadge, SettledDocumentType, FIELD_GRID, TH_CLASS } from '../components/ui';
@@ -392,6 +393,15 @@ export default function InvoiceFormPage() {
     }
   }, [isNew, draft.customer_id, customers, prefilled]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /*
+   * The colours this customer has defined, offered on each goods line
+   * (2026-12-28). Above the early returns below, the rules-of-hooks trap
+   * `npm run lint` exists to catch. Empty until there is a customer, and
+   * empty for a customer with none — which leaves the Colour box the plain
+   * input it always was.
+   */
+  const colours = useColourNames(draft.customer_id);
+
   const { markSaved, pdf, prompt } = useUnsavedChanges(draft, {
     // Deferred, so the mutation declared just below is initialised by the
     // time the dialog can call it. Same condition as the page's Save button.
@@ -777,7 +787,7 @@ export default function InvoiceFormPage() {
           title="Line Items (final dispatch quantities)"
           actions={<ColumnsControl config={draft.column_config} onChange={(c) => set({ column_config: c })} columns={invoiceColumns()} />}
         >
-          <LineItemsEditor items={draft.items} onChange={(items) => set({ items })} currency={draft.currency} taxType={draft.tax_type} config={draft.column_config} omit={INVOICE_OMIT} forced={INVOICE_FORCED} requireHsn />
+          <LineItemsEditor items={draft.items} onChange={(items) => set({ items })} currency={draft.currency} taxType={draft.tax_type} config={draft.column_config} omit={INVOICE_OMIT} forced={INVOICE_FORCED} requireHsn colours={colours} />
           <HeaderCharges
             freight={draft.freight}
             insurance={draft.insurance}

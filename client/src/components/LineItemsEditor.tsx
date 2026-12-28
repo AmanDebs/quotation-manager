@@ -8,6 +8,7 @@ import { shrinkImage } from '../lib/image';
 import { unitOptions, productTypeLabel } from '../pages/Products';
 import { PIECES_PER_BILLING_UNIT, billedQty } from '../lib/pieces';
 import { DEFAULT_TAX_PCT } from '../lib/tax';
+import { ColourInput } from './DocFields';
 
 /**
  * The photo for one line. Clicking the thumbnail replaces it, ✕ clears it.
@@ -139,7 +140,7 @@ const showsPer1000Rate = (unit: string | undefined) => {
  * Amounts shown are a client-side preview; the server recomputes on save.
  */
 export default function LineItemsEditor({
-  items, onChange, currency, taxType, showTax, config = {}, omit, forced, requireHsn, share,
+  items, onChange, currency, taxType, showTax, config = {}, omit, forced, requireHsn, share, colours,
   newLinePct = DEFAULT_TAX_PCT,
 }: {
   items: LineItem[];
@@ -169,6 +170,20 @@ export default function LineItemsEditor({
    * is what refuses.
    */
   requireHsn?: boolean;
+  /**
+   * The colours this document's customer has defined, offered on each goods
+   * line's Colour box (2026-12-28).
+   *
+   * **A prop rather than a query**, the call `share` below already records:
+   * the editor stays free of any notion of a customer, and an **absent prop
+   * leaves the box the plain input it always was** — so the packing list and
+   * the credit note are untouched. Given by the four selling forms, which are
+   * the four documents the colour rule is asked of.
+   *
+   * Still free text: these are suggestions, and a colour nobody has defined
+   * types through exactly as before.
+   */
+  colours?: string[];
   /**
    * Each line's share of the container space this document's goods take up,
    * keyed by line index — the one figure the Container Fitment table gave that
@@ -588,10 +603,14 @@ export default function LineItemsEditor({
                         /* Mandatory on every goods line (2026-09-17); the
                            wrapper takes the same `data-missing` mark `Field`
                            puts on a blank header field, so the one CSS rule
-                           tints this box too. */
-                        <label className="block" data-missing={(it.color ?? '').trim() ? undefined : ''}>
-                          <Input value={it.color ?? ''} onChange={(e) => set(i, { color: e.target.value })} placeholder="Natural" />
-                        </label>
+                           tints this box too. `ColourInput` owns that wrapper
+                           and falls back to the plain box where the customer
+                           has no colours defined. */
+                        <ColourInput
+                          value={it.color ?? ''}
+                          onChange={(v) => set(i, { color: v })}
+                          options={colours ?? []}
+                        />
                       )}
                     </td>
                   )}

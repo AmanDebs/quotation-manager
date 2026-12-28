@@ -66,6 +66,9 @@ const ENTITY_FN: Record<string, Fn> = {
   'production-lots': 'output',
   despatches: 'dispatch',
   products: 'product',
+  // A customer's colours and what they are made of -- the catalogue's own
+  // cell, as the recipe and the QC specification are.
+  colours: 'product',
   'purchase-orders': 'purchasing',
   users: 'team',
   // Who may do what. The same cell that owns the accounts themselves.
@@ -107,6 +110,10 @@ const OWNER_SQL: Record<string, string | null> = {
   // too. Anything missing from this map is refused outright — an entity nobody
   // has thought about must not become readable by being named in a URL.
   products: null,
+  // A colour names a customer, but the customer book is shared and a colour
+  // is reference data about a buyer like their address -- so group-wide,
+  // like the catalogue it belongs beside, rather than scoped.
+  colours: null,
   'purchase-orders': null,
   users: null,
   permissions: null,

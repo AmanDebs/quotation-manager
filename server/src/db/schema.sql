@@ -1267,6 +1267,94 @@ CREATE TABLE IF NOT EXISTS product_qc_params (
 
 CREATE INDEX IF NOT EXISTS idx_product_qc_params_product ON product_qc_params(product_id);
 
+/* ---------------------------------------------------------------------------
+   A COLOUR, AS ONE CUSTOMER KNOWS IT, AND WHAT IT IS MADE OF
+   (2026-12-28: "Colour to be defined for customer with detailed composition --
+   each product could have colour, vendor and dosages %".)
+
+   Colour was a word and nothing else: `color TEXT` on eight tables, mandatory
+   on every goods line of the four selling documents, printed on all four PDFs
+   and on the COA, and resolved everywhere by COALESCE(NULLIF(oi.color, ''),
+   p.color, ''). So the book knew a line was "Bisleri Blue" and nothing about
+   what Bisleri Blue *is* -- which masterbatch, at what dosage, from whom. Two
+   customers' "Blue" were the same word with nothing to tell them apart.
+
+   Everything the answer needs already existed and was not joined up: a
+   masterbatch is an ordinary `materials` row (category 'masterbatch'), a
+   vendor an ordinary `suppliers` row, and `products.weight_grams` is grams a
+   piece -- which is also kilograms per 1000, the basis a dosage percentage
+   turns into a quantity on.
+
+   **Reference only** (the client's own choice): nothing here feeds the
+   material requirement, the shortfall, Raw Material Required or a purchase
+   order. Masterbatch goes on being bought exactly as it was. Feeding the
+   requirement later is an addition rather than a rewrite.
+   --------------------------------------------------------------------------- */
+CREATE TABLE IF NOT EXISTS customer_colors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  -- CASCADE: a colour is reference data about this buyer and goes with them.
+  -- Deliberately **not** added to the customers delete guard -- a customer
+  -- with any history already cannot be deleted at all, so the guard would
+  -- only ever fire on a buyer who has nothing else on file.
+  customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  -- As the documents spell it. Matched **case-insensitively** against the free
+  -- text on an order line, which is the join between the free-text world the
+  -- documents live in and the defined world: a line typed "bisleri blue" finds
+  -- "Bisleri Blue". Nothing on file is rewritten and nothing is refused for
+  -- not matching -- a colour nobody has defined simply has no composition,
+  -- which is the `hasRecipe: false` rule.
+  name TEXT NOT NULL,
+  -- Pantone/RAL, or the buyer's own reference for the shade they approved.
+  shade_ref TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  -- Retiring is the way out, the rule routes/masters.ts states. A retired
+  -- colour is not matched, so a line still naming it reads as undefined
+  -- rather than picking up a composition nobody stands behind.
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_colors_customer ON customer_colors(customer_id);
+
+/* What that colour is made of.
+
+   `product_id` NULL means **any product**: a component naming a product is
+   that product's, one naming none applies wherever this colour is used. So a
+   customer with one blue across twenty products writes one row rather than
+   twenty, and `compositionFor` resolves it with `paramsFor`'s own rule read
+   one level down -- the rows naming this product, else the rows naming no
+   product. Never merged, so there is nothing to reason about. */
+CREATE TABLE IF NOT EXISTS customer_color_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  color_id INTEGER NOT NULL REFERENCES customer_colors(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id),
+  -- The masterbatch. Not restricted to category 'masterbatch': a colour is
+  -- occasionally carried by a pigmented resin or a dyed additive, and the
+  -- category is a filing label rather than a rule -- the editor's picker
+  -- offers the colour categories first and the save accepts any material.
+  material_id INTEGER NOT NULL REFERENCES materials(id),
+  -- The approved source for this shade; blank = not stated.
+  --
+  -- `materials` deliberately has **no** supplier column, and purchasing.ts
+  -- says why: "a material is not the property of one supplier, and writing
+  -- one on would make the second quote for the same resin look like a
+  -- different material." True of resin and not of a shade -- a buyer approves
+  -- a particular masterbatch from a particular house, and another vendor's
+  -- "same" blue is a re-approval. So this is a statement of *specification*,
+  -- where `lastPurchaseByMaterial` goes on deriving where we happen to buy.
+  supplier_id INTEGER REFERENCES suppliers(id),
+  -- Per cent of the **piece's total weight** (the client's own answer, and the
+  -- industry norm): 2% of a 119 g preform is 2.38 g a piece, so 2.38 kg per
+  -- 1000. That kilogram figure is derived by `kgPer1000` and never stored,
+  -- and reads **null, not zero**, where the product has no weight recorded --
+  -- "nobody has said" being a different claim from "needs none".
+  dosage_pct REAL NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_color_items_color ON customer_color_items(color_id);
+
 /* One inspection of a job: a few pieces off the machine, measured. */
 CREATE TABLE IF NOT EXISTS qc_checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

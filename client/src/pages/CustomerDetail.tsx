@@ -360,6 +360,55 @@ export default function CustomerDetailPage() {
           </ListCard>
         )}
 
+        {summary?.colours && summary.colours.rows.length > 0 && (
+          <Card title="Their colours">
+            {/* A shade belongs to one customer, as their tolerances do — and
+                what it is made of is on the Colours page, which is where it is
+                edited. Drawn only when the server sent the section: absent for
+                a caller without `product`, decided there rather than here. */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className={TH_CLASS}>
+                    <th className="pb-2 pr-3">Colour</th>
+                    <th className="pb-2 pr-3">Shade ref.</th>
+                    <th className="pb-2 text-right">Components</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {summary.colours.rows.map((c) => (
+                    <tr key={c.id} className="border-b border-slate-100 last:border-0">
+                      <td className="py-1.5 pr-3">
+                        {c.name}
+                        {Number(c.active) === 0 && (
+                          <span className="ml-1.5 text-xs text-slate-400">(retired)</span>
+                        )}
+                      </td>
+                      <td className="py-1.5 pr-3 text-slate-500">
+                        {c.shade_ref || <span className="text-slate-300">&mdash;</span>}
+                      </td>
+                      {/* "None" rather than 0: a colour with no composition is
+                          a name that resolves to nothing, which is worth
+                          saying in words. */}
+                      <td className="py-1.5 text-right tabular-nums">
+                        {c.components > 0
+                          ? c.components
+                          : <span className="text-amber-700">none</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              What each is made of &mdash; masterbatch, vendor and dosage &mdash; is on the{' '}
+              <Link to={`/colours?customer_id=${customer.id}`} className="text-brand-600 hover:underline">
+                Colours page
+              </Link>.
+            </p>
+          </Card>
+        )}
+
         {summary?.qc && summary.qc.products.length > 0 && (
           <Card title="Their own QC tolerances">
             {/* A customer's rows replace the product default rather than

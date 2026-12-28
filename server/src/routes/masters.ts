@@ -197,6 +197,10 @@ export const MASTERS: MasterConfig[] = [
     ],
     guards: [
       { sql: 'SELECT COUNT(*) AS c FROM purchase_orders WHERE supplier_id = ?', message: 'Purchase orders have been raised on this supplier — retire it instead of deleting' },
+      // Named here rather than left to the foreign key, this file's own rule:
+      // the vendor on a colour is the **approved source for that shade**, so
+      // losing it would quietly drop part of a specification.
+      { sql: 'SELECT COUNT(*) AS c FROM customer_color_items WHERE supplier_id = ?', message: 'This vendor is the approved source on a customer colour — retire it instead of deleting' },
     ],
   },
   {
@@ -233,6 +237,7 @@ export const MASTERS: MasterConfig[] = [
       { sql: 'SELECT COUNT(*) AS c FROM product_materials WHERE material_id = ?', message: 'This material is used in a product recipe and cannot be deleted' },
       { sql: 'SELECT COUNT(*) AS c FROM material_moves WHERE material_id = ?', message: 'This material has stock movements against it — retire it instead of deleting' },
       { sql: 'SELECT COUNT(*) AS c FROM po_items WHERE material_id = ?', message: 'This material appears on a purchase order and cannot be deleted' },
+      { sql: 'SELECT COUNT(*) AS c FROM customer_color_items WHERE material_id = ?', message: 'This material is the masterbatch on a customer colour and cannot be deleted' },
     ],
   },
   {

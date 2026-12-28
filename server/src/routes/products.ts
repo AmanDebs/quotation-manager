@@ -610,6 +610,18 @@ productsRouter.delete('/:id', requirePermission('product', 'full'), (req, res) =
   if (used.c > 0) {
     return res.status(409).json({ error: 'This product is used on existing documents and cannot be deleted' });
   }
+  /*
+   * A colour's composition names a product too, and it is **not** a document —
+   * so it gets its own sentence rather than being added to the sum above,
+   * which is `routes/masters.ts`'s rule that a guard names what is blocking it.
+   * Retiring the product is the way out, as it is for everything else here.
+   */
+  const coloured = db.prepare(
+    'SELECT COUNT(*) AS c FROM customer_color_items WHERE product_id = ?'
+  ).get(id) as { c: number };
+  if (coloured.c > 0) {
+    return res.status(409).json({ error: 'This product is named in a customer colour — retire it instead of deleting' });
+  }
   db.prepare('DELETE FROM products WHERE id = ?').run(id);
   res.json({ ok: true });
 });

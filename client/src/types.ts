@@ -2015,6 +2015,13 @@ export interface CustomerSummary {
     method: string; reference: string; against: string;
   }>;
   qc?: { products: { product_id: number; product_name: string; params: number }[] };
+  /** The colours defined for this buyer — see `customer_colors`. */
+  colours?: {
+    rows: {
+      id: number; name: string; shade_ref: string; active: number;
+      components: number; products: number;
+    }[];
+  };
 }
 
 /**
@@ -2396,3 +2403,63 @@ export interface ProductionLotSummary {
 
 /** The shifts this build offers, sent with the answer rather than copied here. */
 export interface ShiftDef { key: string; label: string }
+
+/* ------------------------------------------------------------------ *
+ * A customer's colours, and what they are made of
+ * ------------------------------------------------------------------ */
+
+/** One component: a masterbatch, a vendor, a dosage. */
+export interface ColourComponent {
+  id: number;
+  color_id: number;
+  /** null = applies to **any** product — see the server's `compositionFor`. */
+  product_id: number | null;
+  product_name: string;
+  material_id: number;
+  material_name: string;
+  material_unit: string;
+  supplier_id: number | null;
+  supplier_name: string;
+  /** Per cent of the piece's total weight. */
+  dosage_pct: number;
+  notes: string;
+  sort_order: number;
+  /**
+   * The dosage as kilograms per 1000 pieces, derived from the product's own
+   * weight. **Null, not zero**, where the row names no product or the product
+   * has no weight recorded: "nobody has said" is a different claim from
+   * "needs none".
+   */
+  kg_per_1000: number | null;
+}
+
+/** A colour as one customer knows it. */
+export interface CustomerColour {
+  id: number;
+  customer_id: number;
+  customer_name: string;
+  name: string;
+  shade_ref: string;
+  notes: string;
+  active: number;
+  created_at: string;
+  /** How many components it carries, whichever product each names. */
+  components: number;
+  /** How many distinct products have components of their own. */
+  products: number;
+  /** How many rows apply to every product. */
+  any_product: number;
+}
+
+export interface CustomerColourFull extends CustomerColour {
+  items: ColourComponent[];
+}
+
+/** Whose rows answered — see the server's `ColourOwner`. */
+export type ColourOwner = 'product' | 'any' | 'none';
+
+export interface ColourComposition {
+  colour: CustomerColour | null;
+  items: ColourComponent[];
+  owner: ColourOwner;
+}

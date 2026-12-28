@@ -90,6 +90,17 @@ export interface CustomerSummary {
   payments?: Section<PaymentLine>;
   /** Products this customer is measured differently on — see `product_qc_params.customer_id`. */
   qc?: { products: { product_id: number; product_name: string; params: number }[] };
+  /**
+   * The colours defined for this buyer and what each is made of
+   * (2026-12-28) — the direct analogue of `qc` above, and read off the same
+   * kind of record: a shade belongs to one customer, like their tolerances.
+   */
+  colours?: {
+    rows: {
+      id: number; name: string; shade_ref: string; active: number;
+      components: number; products: number;
+    }[];
+  };
 }
 
 const count = (sql: string, id: number): number =>
@@ -286,6 +297,29 @@ export function customerSummary(req: AuthedRequest, customerId: number): Custome
          LEFT JOIN proforma_invoices pi ON pi.id = p.pi_id
          WHERE p.customer_id = ? ORDER BY p.date DESC, p.id DESC LIMIT ${RECENT}`
       ).all(customerId) as unknown as PaymentLine[],
+    };
+  }
+
+  /* --------------------------------------------------------- their own shades */
+  /*
+   * On `product`, the catalogue's own cell, as the record itself is. Absent
+   * rather than empty for a caller without it — this file's own rule, decided
+   * on the server so the client never holds a second copy of the access table.
+   */
+  if (allows(req, 'product')) {
+    out.colours = {
+      rows: db.prepare(
+        `SELECT c.id, c.name, c.shade_ref, c.active,
+                (SELECT COUNT(*) FROM customer_color_items ci WHERE ci.color_id = c.id) AS components,
+                (SELECT COUNT(DISTINCT ci.product_id) FROM customer_color_items ci
+                  WHERE ci.color_id = c.id AND ci.product_id IS NOT NULL) AS products
+         FROM customer_colors c
+         WHERE c.customer_id = ?
+         ORDER BY c.active DESC, c.name, c.id`
+      ).all(customerId) as {
+        id: number; name: string; shade_ref: string; active: number;
+        components: number; products: number;
+      }[],
     };
   }
 

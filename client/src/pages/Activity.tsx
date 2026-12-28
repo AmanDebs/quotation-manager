@@ -27,6 +27,7 @@ const ENTITY_LABEL: Record<string, string> = {
   users: 'User', companies: 'Company', auth: 'Sign-in', stock: 'Stock',
   locations: 'Location', suppliers: 'Supplier', transporters: 'Transporter',
   materials: 'Material', machines: 'Machine', moulds: 'Mould',
+  colours: 'Colour',
 };
 
 /** The entities with a page to link back to. The rest are records without one. */
@@ -44,6 +45,7 @@ const LINK: Record<string, (id: number) => string> = {
   'work-orders': () => '/work-orders',
   'purchase-orders': () => '/purchase-orders',
   followups: () => '/followups',
+  colours: () => '/colours',
 };
 
 interface Facets {

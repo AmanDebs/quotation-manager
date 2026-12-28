@@ -1,5 +1,5 @@
 import { createContext, isValidElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode, ButtonHTMLAttributes, InputHTMLAttributes, KeyboardEvent, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
+import type { CSSProperties, ReactNode, ButtonHTMLAttributes, InputHTMLAttributes, KeyboardEvent, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
 import { createPortal } from 'react-dom';
 import { fmtDate } from '../lib/format';
 
@@ -184,6 +184,99 @@ export function Select({ className = '', ...props }: SelectHTMLAttributes<HTMLSe
 }
 
 /* ------------------------------------------------------------------ *
+ * Where a dropdown panel goes
+ * ------------------------------------------------------------------ */
+
+export interface PanelBox {
+  left: number; top: number; width: number; flip: boolean; max: number;
+}
+
+/**
+ * Places a portalled panel under (or over) the control that opened it, and
+ * closes it on a click anywhere else.
+ *
+ * Extracted from `SearchSelect` when `SuggestInput` became its second caller
+ * (2026-12-28, the colour box in the line-items editor). A second copy of this
+ * is how two dropdowns in one app come to behave differently from each other —
+ * and every line of it is here because something went wrong without it:
+ *
+ * - **A portal on `<body>`.** Both callers now sit inside a table in an
+ *   `overflow-x-auto` wrapper, and a scroll container clips on *both* axes, so
+ *   a panel positioned inside one is cut off at the row below. Same family as
+ *   the trap that keeps `overflow-hidden` off `Card`.
+ * - **WANTED decides the side, not what the list currently measures**, or the
+ *   panel flips about as rows filter away.
+ * - **Clamped to the room on that side.** Unclamped it simply ran off the
+ *   bottom, and being fixed-positioned nothing could scroll it back — measured
+ *   in a short window, the last 31px of the list were unreachable. FLOOR is
+ *   where clamping stops helping: a panel a few rows deep hanging over the
+ *   edge beats one two rows deep.
+ * - **READABLE is a floor on the width.** A native `<select>` draws its list
+ *   as wide as its longest option, and the column this first landed in is
+ *   100px — at the anchor's own width every product name wrapped over three
+ *   lines. Pulled left where that would take it off the screen.
+ * - **A layout effect, and the placement is thrown away on close**, so the
+ *   panel can only ever draw at a position measured for this opening:
+ *   measuring after paint would put it on screen a frame late, and holding the
+ *   last placement would make that frame the previous open's coordinates.
+ * - **Scroll is listened for in capture**, so a scroll of the table's own
+ *   wrapper is heard and not just the window's.
+ */
+export function useAnchoredPanel(open: boolean, close: () => void) {
+  const [box, setBox] = useState<PanelBox | null>(null);
+  const anchor = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+
+  const place = useCallback(() => {
+    const el = anchor.current;
+    if (!el) return;
+    const WANTED = 264, GAP = 8, FLOOR = 120, READABLE = 300;
+    const r = el.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom - GAP;
+    const above = r.top - GAP;
+    const flip = below < WANTED && above > below;
+    const room = flip ? above : below;
+    const width = Math.max(r.width, Math.min(READABLE, window.innerWidth - 2 * GAP));
+    setBox({
+      left: Math.max(GAP, Math.min(r.left, window.innerWidth - width - GAP)),
+      top: flip ? r.top - 2 : r.bottom + 2, width, flip,
+      max: Math.max(FLOOR, Math.min(WANTED, room)),
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) { setBox(null); return; }
+    place();
+    const replace = () => place();
+    window.addEventListener('scroll', replace, true);
+    window.addEventListener('resize', replace);
+    const outside = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (anchor.current?.contains(t) || panel.current?.contains(t)) return;
+      close();
+    };
+    document.addEventListener('mousedown', outside);
+    return () => {
+      window.removeEventListener('scroll', replace, true);
+      window.removeEventListener('resize', replace);
+      document.removeEventListener('mousedown', outside);
+    };
+    // `close` is a caller's setter and is deliberately not a dependency: it is
+    // re-made on every render, and listing it would tear the listeners down
+    // and rebuild them each time, losing nothing and costing every keystroke.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, place]);
+
+  /** The style a portalled panel is drawn with, so both callers agree. */
+  const panelStyle = (b: PanelBox): CSSProperties => ({
+    position: 'fixed', left: b.left, width: b.width, zIndex: 60, maxHeight: b.max,
+    ...(b.flip ? { bottom: window.innerHeight - b.top } : { top: b.top }),
+  });
+
+  return { box, anchor, panel, panelStyle };
+}
+
+/* ------------------------------------------------------------------ *
  * A select you can type into
  * ------------------------------------------------------------------ */
 
@@ -238,9 +331,7 @@ export function SearchSelect({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
-  const [box, setBox] = useState<{ left: number; top: number; width: number; flip: boolean; max: number } | null>(null);
-  const anchor = useRef<HTMLDivElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
+  const { box, anchor, panel, panelStyle } = useAnchoredPanel(open, () => setOpen(false));
 
   const selected = options.find((o) => o.value === value);
 
@@ -259,69 +350,12 @@ export function SearchSelect({
    */
   const nothingFound = query.trim() !== '' && matches.every((o) => o.sticky) && options.some((o) => !o.sticky);
 
-  /*
-   * Where the panel goes, and how tall it is allowed to be.
-   *
-   * WANTED is what it would like — deciding the side on that rather than on
-   * what the list currently measures keeps it from flipping about as the rows
-   * filter away. Where neither side can give that much, it takes the roomier
-   * side and is **clamped to the room there**: unclamped it simply ran off the
-   * bottom of the window, and being fixed-positioned nothing could scroll it
-   * back — measured in a short window, the last 31px of the list were
-   * unreachable. FLOOR is the point below which clamping stops helping, and a
-   * panel a few rows deep hanging over the edge beats one two rows deep.
-   */
-  const place = useCallback(() => {
-    const el = anchor.current;
-    if (!el) return;
-    const WANTED = 264, GAP = 8, FLOOR = 120, READABLE = 300;
-    const r = el.getBoundingClientRect();
-    const below = window.innerHeight - r.bottom - GAP;
-    const above = r.top - GAP;
-    const flip = below < WANTED && above > below;
-    const room = flip ? above : below;
-    // A native <select> draws its list as wide as its longest option, and the
-    // column this first landed in is 100px — at the anchor's own width every
-    // product name wrapped over three lines. So the panel is at least
-    // READABLE wide, pulled left where that would take it off the screen.
-    const width = Math.max(r.width, Math.min(READABLE, window.innerWidth - 2 * GAP));
-    setBox({
-      left: Math.max(GAP, Math.min(r.left, window.innerWidth - width - GAP)),
-      top: flip ? r.top - 2 : r.bottom + 2, width, flip,
-      max: Math.max(FLOOR, Math.min(WANTED, room)),
-    });
-  }, []);
-
-  /*
-   * A layout effect, and the placement is thrown away on close, so the panel
-   * can only ever draw at a position measured for this opening — measuring
-   * after paint would put it on screen a frame late, and holding the last
-   * placement would let that frame be the previous open's coordinates.
-   */
-  useLayoutEffect(() => {
-    if (!open) { setBox(null); return; }
-    place();
-    const replace = () => place();
-    // Capture, so a scroll of the table's own wrapper is heard too.
-    window.addEventListener('scroll', replace, true);
-    window.addEventListener('resize', replace);
-    const outside = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (anchor.current?.contains(t) || panel.current?.contains(t)) return;
-      setOpen(false);
-    };
-    document.addEventListener('mousedown', outside);
-    return () => {
-      window.removeEventListener('scroll', replace, true);
-      window.removeEventListener('resize', replace);
-      document.removeEventListener('mousedown', outside);
-    };
-  }, [open, place]);
-
-  // Keep the highlighted row on screen when the keyboard moves it.
+  // Keep the highlighted row on screen when the keyboard moves it. `panel` is
+  // a ref and so stable across renders, but it now arrives from a hook rather
+  // than from `useRef` here, which the linter cannot see — so it is listed.
   useEffect(() => {
     panel.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [active, open]);
+  }, [active, open, panel]);
 
   if (plain) return <StaticValue title={title}>{selected?.label ?? ''}</StaticValue>;
 
@@ -366,10 +400,7 @@ export function SearchSelect({
         <div
           ref={panel}
           role="listbox"
-          style={{
-            position: 'fixed', left: box.left, width: box.width, zIndex: 60, maxHeight: box.max,
-            ...(box.flip ? { bottom: window.innerHeight - box.top } : { top: box.top }),
-          }}
+          style={panelStyle(box)}
           className="overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg"
         >
           {matches.length === 0 && (

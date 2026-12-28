@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { LineItem } from '../types';
-import { Button, Input, Select, Textarea, Field, StaticValue, useReadOnlyFields } from './ui';
+import { Button, Input, Select, Textarea, Field, StaticValue, useAnchoredPanel, useReadOnlyFields } from './ui';
 import { fmtMoney } from '../lib/format';
 import { linesTotal } from '../lib/pieces';
 
@@ -162,11 +163,13 @@ export const PAYMENT_TERMS_EXPORT: Suggestion[] = [
  * mattered: the box is a plain text input, so "CIF Mozambique" can be typed
  * over the suggestion.
  *
- * The panel is positioned **inside a relative wrapper** rather than portalled
- * the way `SearchSelect` is. That is deliberate and only safe here: these are
- * header fields on a `Card`, which has no `overflow` of its own — the reason
- * `Card` must never gain `overflow-hidden`. The line-items table is the case
- * that needs a portal, and this is not it.
+ * The panel sits **inside a relative wrapper** by default, which is safe for a
+ * header field on a `Card` — that has no `overflow` of its own, the reason
+ * `Card` must never gain `overflow-hidden`. `portal` serves the case this
+ * comment used to name as the one it could not: the line-items table, whose
+ * `overflow-x-auto` wrapper clips on both axes, so a panel anchored in a 96px
+ * cell is cut off at the row below. It borrows `SearchSelect`'s own placement
+ * through `useAnchoredPanel` rather than growing a second copy of it.
  *
  * It is one component with two callers rather than two components, because two
  * copies of a control is how the two come to look different from each other.
@@ -183,7 +186,7 @@ const NL = String.fromCharCode(10);
 const partsOf = (v: string) => v.split(';').map((s) => s.trim()).filter(Boolean);
 
 function SuggestInput({
-  options, value, onChange, onPick, disabled, placeholder, label, multiple, strict,
+  options, value, onChange, onPick, disabled, placeholder, label, multiple, strict, portal,
 }: {
   options: Suggestion[];
   value: string;
@@ -218,20 +221,32 @@ function SuggestInput({
    * next ordinary save would destroy a record to tidy a dropdown.
    */
   strict?: boolean;
+  /**
+   * Draw the panel on `<body>` rather than inside the wrapper — for a caller
+   * that sits in a scroll container, which clips on both axes. See above.
+   */
+  portal?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
+  /*
+   * The portalled placement and the click-away that goes with it. Asked for
+   * unconditionally, a hook not being callable conditionally; it does nothing
+   * while the panel is shut, and the inline path ignores `box` entirely.
+   */
+  const { box, anchor, panel, panelStyle } = useAnchoredPanel(open && !!portal, () => setOpen(false));
 
-  // Close on a click anywhere else. Registered only while open, so the app is
+  // Close on a click anywhere else — the inline path's own version of what the
+  // hook does for the portalled one. Registered only while open, so the app is
   // not listening to every click on every form for the sake of one field.
   useEffect(() => {
-    if (!open) return;
+    if (!open || portal) return;
     const onDown = (e: MouseEvent) => {
       if (!wrap.current?.contains(e.target as Node)) setOpen(false);
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [open]);
+  }, [open, portal]);
 
   // Typing filters the suggestions, but never removes them all: a basis
   // qualified with a place ("CIF Mozambique") stops matching its own code
@@ -268,8 +283,60 @@ function SuggestInput({
 
   if (useReadOnlyFields()) return <StaticValue>{value}</StaticValue>;
 
+  /*
+   * The options, hoisted so the inline panel and the portalled one draw the
+   * identical list. Two copies of it is how the two would come to differ.
+   */
+  const list = (
+    <>
+        {shown.map((t) => (
+          <button
+            key={t.value}
+            type="button"
+            // `onMouseDown` with `preventDefault` keeps the focus in the box,
+            // which is what lets a multi-select take a second pick without
+            // the click-away closing the panel first.
+            onMouseDown={(e) => { e.preventDefault(); pick(t); }}
+            // `leading-snug`: a payment term runs to a sentence and wraps in
+            // a narrow column, and two lines of an option have to read as
+            // one entry rather than as two.
+            className={`flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm leading-snug hover:bg-slate-50 ${
+              isPicked(t) ? 'font-medium text-brand-700' : 'text-slate-700'
+            }`}
+          >
+            {multiple && (
+              <span
+                className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                  isPicked(t) ? 'border-brand-600 bg-brand-600 text-white' : 'border-slate-300 bg-white'
+                }`}
+              >
+                {isPicked(t) && (
+                  <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="3">
+                    <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                )}
+              </span>
+            )}
+            <span>{t.label}</span>
+          </button>
+        ))}
+        {/* With nothing typeable there has to be a way back to blank — the
+            desk name on the Team page is optional, and so is the credit
+            note's. Offered only where there is something to clear. */}
+        {strict && !!value.trim() && (
+          <button
+            type="button"
+            onMouseDown={(e) => { e.preventDefault(); onChange(''); setOpen(false); }}
+            className="mt-1 flex w-full border-t border-slate-100 px-3 py-1.5 text-left text-sm text-slate-400 hover:bg-slate-50 hover:text-slate-600"
+          >
+            Clear
+          </button>
+        )}
+    </>
+  );
+
   return (
-    <div className="relative" ref={wrap}>
+    <div className="relative" ref={portal ? anchor : wrap}>
       <Input
         disabled={disabled}
         // Not `disabled`: a disabled box is grey and unfocusable, and this one
@@ -298,54 +365,74 @@ function SuggestInput({
           </svg>
         </button>
       )}
-      {open && !disabled && (
+      {open && !disabled && !portal && (
         <div className="absolute z-30 mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white py-1 shadow-lg">
-          {shown.map((t) => (
-            <button
-              key={t.value}
-              type="button"
-              // `onMouseDown` with `preventDefault` keeps the focus in the box,
-              // which is what lets a multi-select take a second pick without
-              // the click-away closing the panel first.
-              onMouseDown={(e) => { e.preventDefault(); pick(t); }}
-              // `leading-snug`: a payment term runs to a sentence and wraps in
-              // a narrow column, and two lines of an option have to read as
-              // one entry rather than as two.
-              className={`flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm leading-snug hover:bg-slate-50 ${
-                isPicked(t) ? 'font-medium text-brand-700' : 'text-slate-700'
-              }`}
-            >
-              {multiple && (
-                <span
-                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                    isPicked(t) ? 'border-brand-600 bg-brand-600 text-white' : 'border-slate-300 bg-white'
-                  }`}
-                >
-                  {isPicked(t) && (
-                    <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="3">
-                      <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  )}
-                </span>
-              )}
-              <span>{t.label}</span>
-            </button>
-          ))}
-          {/* With nothing typeable there has to be a way back to blank — the
-              desk name on the Team page is optional, and so is the credit
-              note's. Offered only where there is something to clear. */}
-          {strict && !!value.trim() && (
-            <button
-              type="button"
-              onMouseDown={(e) => { e.preventDefault(); onChange(''); setOpen(false); }}
-              className="mt-1 flex w-full border-t border-slate-100 px-3 py-1.5 text-left text-sm text-slate-400 hover:bg-slate-50 hover:text-slate-600"
-            >
-              Clear
-            </button>
-          )}
+          {list}
         </div>
       )}
+      {open && !disabled && portal && box && createPortal(
+        <div
+          ref={panel}
+          style={panelStyle(box)}
+          className="overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg"
+        >
+          {list}
+        </div>,
+        document.body
+      )}
     </div>
+  );
+}
+
+/**
+ * The colour on a goods line, offering the ones this customer has defined
+ * (2026-12-28).
+ *
+ * **Still free text**, which is the whole of what makes it safe: the colour is
+ * mandatory on every goods line of the four selling documents and the live
+ * book holds 800-odd imported lines typed by hand, so a list that refused
+ * anything else would refuse most of them. A colour nobody has defined still
+ * types through, and the `unitOptions` rule — a value a saved row holds stays
+ * on it — applies exactly as it does to a delivery basis qualified with a
+ * place.
+ *
+ * **Portalled**, because this one lives in the line-items table rather than on
+ * a `Card`: see `SuggestInput`'s own note.
+ *
+ * **With nothing to offer it is the plain box it always was.** `SuggestInput`
+ * never filters its list to nothing on purpose — a list that emptied itself
+ * reads as one that failed to load — but a caller handing it *no* options at
+ * all would draw an empty panel, and on the day this ships that is every
+ * customer. So the chevron appears once there is something behind it.
+ *
+ * The `data-missing` wrapper is kept from the plain box it replaces, so the
+ * one CSS rule in `index.css` goes on tinting a blank cell.
+ */
+export function ColourInput({
+  value, onChange, options, disabled,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  /** This customer's defined colours. Empty is an ordinary state, not a fault. */
+  options: string[];
+  disabled?: boolean;
+}) {
+  return (
+    <label className="block" data-missing={value.trim() ? undefined : ''}>
+      {options.length === 0 ? (
+        <Input value={value} onChange={(e) => onChange(e.target.value)} disabled={disabled} placeholder="Natural" />
+      ) : (
+        <SuggestInput
+          options={options.map((c) => ({ value: c, label: c }))}
+          value={value}
+          onChange={onChange}
+          disabled={disabled}
+          placeholder="Natural"
+          label="Choose a colour"
+          portal
+        />
+      )}
+    </label>
   );
 }
 

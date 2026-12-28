@@ -11,6 +11,7 @@ import CustomerDetailPage from './pages/CustomerDetail';
 import PaymentsPage from './pages/Payments';
 import ProductsPage from './pages/Products';
 import SuppliersPage from './pages/Suppliers';
+import ColoursPage from './pages/Colours';
 import ContainerPlannerPage from './pages/ContainerPlanner';
 import EnquiriesPage from './pages/Enquiries';
 import QuotationsPage from './pages/Quotations';
@@ -200,6 +201,9 @@ export const routes: RouteObject[] = [
       // The supplier book, moved out of the Production Masters tabs on
       // 2026-10-08. Same list, same `master` cell — see pages/Suppliers.
       { path: '/suppliers', element: <Needs fn="master"><SuppliersPage /></Needs> },
+      // A customer's colours and what they are made of (2026-12-28). The
+      // catalogue's own cell, as the recipe and the QC specification are.
+      { path: '/colours', element: <Needs fn="product"><ColoursPage /></Needs> },
       { path: '/container-planner', element: <Needs fn="product"><ContainerPlannerPage /></Needs> },
       { path: '/enquiries', element: <Needs fn="enquiry"><EnquiriesPage /></Needs> },
       { path: '/quotations', element: <Needs fn="quotation"><QuotationsPage /></Needs> },

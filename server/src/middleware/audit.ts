@@ -44,6 +44,8 @@ const TABLES: Record<string, string> = {
   'production-lots': 'production_lots',
   despatches: 'despatches',
   'purchase-orders': 'purchase_orders',
+  // A customer's colours, whose components are the child table below.
+  colours: 'customer_colors',
   companies: 'companies',
   users: 'users',
   // The six masters, mounted at their own paths by routes/masters.ts.
@@ -82,6 +84,9 @@ const ITEM_TABLES: Record<string, { table: string; fk: string; order?: string }>
    * — the default killed the boot with *no such column: sort_order*.
    */
   'production-lots': { table: 'production_entries', fk: 'lot_id', order: 'work_order_id, id' },
+  // A colour's components. Needs no custom `order`: unlike production_entries
+  // this child carries a `sort_order`, which is the editor's own row order.
+  colours: { table: 'customer_color_items', fk: 'color_id' },
 };
 
 /**

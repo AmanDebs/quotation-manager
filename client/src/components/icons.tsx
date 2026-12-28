@@ -61,6 +61,8 @@ const PATHS = {
   building: <><path d="M4 21V6a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v15" /><path d="M15 10h3a2 2 0 0 1 2 2v9" /><path d="M8 8h3" /><path d="M8 12h3" /><path d="M8 16h3" /><path d="M2.5 21h19" /></>,
   // Product — a price tag.
   tag: <><path d="M11.5 3H20v8.5l-8.7 8.7a1.5 1.5 0 0 1-2.1 0l-6.4-6.4a1.5 1.5 0 0 1 0-2.1z" /><circle cx="16" cy="8" r="1.4" /></>,
+  // Colours — a droplet of masterbatch.
+  droplet: <><path d="M12 3.5c3.2 3.6 5.5 6.3 5.5 9a5.5 5.5 0 0 1-11 0c0-2.7 2.3-5.4 5.5-9z" /><path d="M9.5 13.5a2.5 2.5 0 0 0 2.5 2.5" /></>,
   // Container planner — a ship.
   ship: <><path d="M3.5 14.5 5 10h14l1.5 4.5" /><path d="M8 10V6.5h8V10" /><path d="M12 4v2.5" /><path d="M2.5 15.5c1.6 0 1.6 1.5 3.2 1.5s1.6-1.5 3.2-1.5 1.6 1.5 3.1 1.5 1.6-1.5 3.2-1.5 1.6 1.5 3.2 1.5 1.6-1.5 3.1-1.5" /><path d="M4.5 20c1.6 0 1.6-1.5 3.2-1.5S9.3 20 10.9 20s1.6-1.5 3.2-1.5S15.7 20 17.3 20" /></>,
   // Production masters — a works.

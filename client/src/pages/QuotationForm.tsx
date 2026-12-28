@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate, useParams, useSearchParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
+import { useColourNames } from '../lib/useColourNames';
 import type { Quotation, Customer, LineItem, TaxType, ColumnConfig } from '../types';
 import { Button, Input, Textarea, Select, Field, PageHeader, ErrorText, Card, StatusBadge, ReadOnlyFields, labelClass, FIELD_GRID, FIELD_GRID_PLAIN, SettledDocumentType, NOTES_ROWS } from '../components/ui';
 import { PdfLink } from '../components/PdfLink';
@@ -181,6 +182,15 @@ export default function QuotationFormPage() {
         : {}),
     }));
   };
+
+  /*
+   * The colours this customer has defined, offered on each goods line
+   * (2026-12-28). Above the early returns below, the rules-of-hooks trap
+   * `npm run lint` exists to catch. Empty until there is a customer, and
+   * empty for a customer with none — which leaves the Colour box the plain
+   * input it always was.
+   */
+  const colours = useColourNames(draft.customer_id);
 
   const { markSaved, pdf, prompt } = useUnsavedChanges(draft, {
     // Deferred, so the mutation declared just below is initialised by the
@@ -520,7 +530,7 @@ export default function QuotationFormPage() {
             <ReadOnlyItems items={draft.items} currency={draft.currency} />
           ) : (
             <>
-              <LineItemsEditor newLinePct={newLineTaxPct(taxChoice)} items={draft.items} onChange={(items) => set({ items })} currency={draft.currency} taxType={draft.tax_type} config={draft.column_config} omit={quotationOmit(!!draft.is_export)} forced={QUOTATION_FORCED} />
+              <LineItemsEditor newLinePct={newLineTaxPct(taxChoice)} items={draft.items} onChange={(items) => set({ items })} currency={draft.currency} taxType={draft.tax_type} config={draft.column_config} omit={quotationOmit(!!draft.is_export)} forced={QUOTATION_FORCED} colours={colours} />
               <HeaderCharges
                 freight={draft.freight}
                 insurance={draft.insurance}

@@ -20,6 +20,7 @@ import { settingsRouter } from './routes/settings.js';
 import { companiesRouter } from './routes/companies.js';
 import { customersRouter } from './routes/customers.js';
 import { productsRouter } from './routes/products.js';
+import { coloursRouter } from './routes/colours.js';
 import { mountMasters } from './routes/masters.js';
 import { enquiriesRouter } from './routes/enquiries.js';
 import { quotationsRouter } from './routes/quotations.js';
@@ -114,6 +115,8 @@ app.use('/api/work-orders', requireAuth, workOrdersRouter);
 // `output` cell -- the routes/workOrders.ts lesson about a mount that is too
 // specific pre-empting a route's own guard.
 app.use('/api/production-lots', requireAuth, productionLotsRouter);
+// Guarded per route rather than at the mount -- see routes/colours.ts.
+app.use('/api/colours', requireAuth, coloursRouter);
 // The shift plan. Mounted on `requireAuth` alone with a guard per route: it
 // serves two cells — reading the board is `work_order: view`, planning a run
 // is `full` — and a mount runs before the router, so an exception inside one

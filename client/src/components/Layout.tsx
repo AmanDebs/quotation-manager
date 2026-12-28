@@ -130,6 +130,9 @@ const NAV: { heading: string; items: NavItem[] }[] = [
       // `master` cell it had as a tab on Production Masters, so every team
       // sees the page and the controls are what differ.
       { to: '/suppliers', label: 'Suppliers', icon: 'building', needs: 'master' },
+      // What each customer's colour is made of. On `product`, the cell the
+      // catalogue and its recipes already sit on.
+      { to: '/colours', label: 'Colours', icon: 'droplet', needs: 'product' },
       { to: '/container-planner', label: 'Container Planner', icon: 'ship', needs: 'product' },
     ],
   },
