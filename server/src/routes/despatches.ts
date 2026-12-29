@@ -40,6 +40,13 @@ export const despatchesRouter = Router();
 
 const listSql = `
   SELECT d.*, o.number AS order_number, o.customer_id,
+         -- Which book the order is on, so the register can offer Raise
+         -- invoice on an export trip alone: POST /invoices refuses a domestic
+         -- one outright (a domestic sale is invoiced in Tally, 2026-09-16),
+         -- and a button that can only answer 409 is the
+         -- form-offers-what-the-API-refuses trap. (No backticks: this comment
+         -- is inside a template literal.)
+         o.is_export,
          c.name AS customer_name,
          l.name AS location_name, t.name AS transporter_name,
          i.number AS invoice_number, u.name AS created_by_name,

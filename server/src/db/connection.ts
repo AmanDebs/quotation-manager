@@ -352,6 +352,23 @@ addColumnIfMissing('packing_lists', 'shipment_type', "TEXT NOT NULL DEFAULT ''")
  * bounded by the containers of one shipment.
  */
 addColumnIfMissing('packing_list_items', 'packed_qty', 'REAL');
+/*
+ * Which **order line** an invoice line bills (2026-12-29, the client: *"A
+ * proforma can have multiple commercial invoice"*). An order shipped in two
+ * containers is invoiced once per consignment, so an invoice carries only some
+ * of the order's lines and its own positions stop being the order's -- which
+ * silently credited `dispatchProgress`, `billed_lines`, `invoicesByLine` and
+ * the variance check to the wrong lines. The same column
+ * `despatch_items.order_line` has carried for the same reason since the
+ * register was written.
+ *
+ * Nullable, and NULL on every row already on file -- which is what makes it
+ * safe: `invoiceOrderLine` reads a line stating none as billing its own
+ * position, exactly as all four readers did before the column existed. No
+ * index: it is read with the invoice's own rows, which
+ * `idx_invoice_items_invoice` already covers.
+ */
+addColumnIfMissing('invoice_items', 'order_line', 'INTEGER');
 addColumnIfMissing('quotations', 'freight', 'REAL NOT NULL DEFAULT 0');
 addColumnIfMissing('quotations', 'insurance', 'REAL NOT NULL DEFAULT 0');
 addColumnIfMissing('quotations', 'inco_terms', "TEXT NOT NULL DEFAULT ''");

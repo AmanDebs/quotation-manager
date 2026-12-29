@@ -990,6 +990,9 @@ export interface Despatch {
   invoice_id: number | null;
   notes: string;
   order_number?: string; customer_id?: number; customer_name?: string;
+  /** Which book the order behind this trip is on — the register offers *Raise
+   *  invoice* on an export trip alone, a domestic sale being invoiced in Tally. */
+  is_export?: number;
   location_name?: string | null; transporter_name?: string | null;
   invoice_number?: string | null; created_by_name?: string | null;
   /**
@@ -1214,6 +1217,25 @@ export interface LineItem {
    * It bills at its own price and stays out of every quantity total.
    */
   is_charge?: number;
+  /**
+   * Which **order line** this commercial invoice line bills (2026-12-29).
+   *
+   * An order shipped in two containers is invoiced once per consignment, so an
+   * invoice carries only some of the order's lines and its own positions are no
+   * longer the order's. Stated by the dispatch prefill; null everywhere else,
+   * which the server reads as "my own position", so nothing already raised
+   * moves. Harmless on the other document types, like `code` and `supplier`
+   * above.
+   */
+  order_line?: number | null;
+  /**
+   * What this order line holds and what is already billed of it, in pieces —
+   * sent by `prefill/from-despatch` for the form to show and **never stored**.
+   * The server's `ci_overbilled` warning is what actually judges it; these are
+   * so the person typing can see the figure before the strip tells them.
+   */
+  ordered_pcs?: number | null;
+  already_billed?: number | null;
 }
 
 export type TaxType = 'none' | 'cgst_sgst' | 'igst';

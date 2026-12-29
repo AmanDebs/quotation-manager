@@ -1,8 +1,9 @@
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
+import { useCan } from '../App';
 import type { Order, Despatch } from '../types';
-import { Card, EmptyState, TH_CLASS } from './ui';
+import { Button, Card, EmptyState, TH_CLASS } from './ui';
 import { fmtQty, fmtMoney, fmtDate } from '../lib/format';
 import { piecesOrdered } from '../lib/pieces';
 
@@ -22,6 +23,10 @@ import { piecesOrdered } from '../lib/pieces';
  */
 
 export default function DispatchTab({ order }: { order: Order }) {
+  const navigate = useNavigate();
+  // Raising the invoice is the invoice function's, not dispatch's — the two
+  // are different questions and are asked separately; see the register.
+  const canInvoice = useCan()('invoice', 'full');
   const key = ['despatches', String(order.id)];
   const { data: trips = [] } = useQuery({
     queryKey: key,
@@ -172,9 +177,26 @@ export default function DispatchTab({ order }: { order: Order }) {
                       <td className="py-2 pr-3 text-right tabular-nums">{pieces ? fmtQty(pieces) : '—'}</td>
                       <td className="py-2 pr-3 text-right tabular-nums">{boxes ? fmtQty(boxes) : '—'}</td>
                       <td className="py-2 pr-3">
+                        {/* An unbilled trip is where the next invoice is
+                            raised from (2026-12-29) — the register's own cell,
+                            on the page somebody is already looking at the
+                            order from. Drawn only where the save would
+                            succeed: `invoice: full`, and an export order,
+                            `POST /invoices` refusing a domestic one. */}
                         {d.invoice_number
                           ? <span className="text-slate-600">{d.invoice_number}</span>
-                          : <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">not billed</span>}
+                          : canInvoice && Number(order.is_export) === 1
+                            ? (
+                              <Button
+                                variant="ghost"
+                                className="px-2 py-0.5 text-xs"
+                                title="Raise a commercial invoice for this shipment — the lines come from what went on it"
+                                onClick={() => navigate(`/invoices/new?from_despatch=${d.id}`)}
+                              >
+                                Raise invoice
+                              </Button>
+                            )
+                            : <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">not billed</span>}
                       </td>
                       <td className="whitespace-nowrap py-2 text-right">
                         {/* The document that travels with the lorry. A plain

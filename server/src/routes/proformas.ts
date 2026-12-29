@@ -11,7 +11,7 @@ import { incompleteError, checkDocument } from '../services/documentChecks.js';
 import { listBody } from '../services/pagination.js';
 import { searchClause } from '../services/search.js';
 import { proformaAdvance } from '../services/receivables.js';
-import { lockError, syncQuotationConverted, alreadyConvertedError } from '../services/documentChain.js';
+import { lockError, syncQuotationConverted, alreadyConvertedError, orderHandoffHeader } from '../services/documentChain.js';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import {
   columnWhere, readColumnFilters, facetOver, isColumnOf, type ColumnSpecs,
@@ -513,76 +513,19 @@ proformasRouter.get('/prefill/from-order/:orderId', (req: AuthedRequest, res) =>
   const oid = Number(req.params.orderId);
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(oid) as Record<string, unknown> | undefined;
   if (!o || !canAccessCustomer(req, Number(o.customer_id))) return res.status(404).json({ error: 'Sales order not found' });
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(Number(o.customer_id)) as Record<string, unknown>;
   const items = db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY sort_order, id').all(oid);
-  const isExport = Number(o.is_export) === 1;
-  /**
-   * The proforma this order was booked from, if there is one.
+  /*
+   * The header is `orderHandoffHeader` — shared with the invoice's
+   * `prefill/from-despatch`, which inherits the identical fields and differs
+   * only in its lines. The two carried their own copies for a day and that is
+   * how they would have come to prefill different bank accounts.
    *
-   * Meaningless to a proforma — it has no pi_id column, so headerValues drops
-   * it — but this endpoint also feeds the invoice form, and there it matters a
-   * great deal. An invoice with a null pi_id is not allocated any of the
-   * advance taken against that proforma (services/receivables.ts credits an
-   * advance across the invoices raised from that PI) and skips the 10%
-   * quantity-variance check, which is gated on the same column. With the
-   * process running proforma to order to invoice, raising the invoice from the
-   * order is the normal path, so the link has to survive it.
-   *
-   * Resolved backwards, earliest first, because the link lives on
-   * proforma_invoices.order_id and two proformas can each claim one order.
+   * The lines are the order's own, at their **full ordered quantity**, which
+   * is right for the document this feeds: a proforma raised from an order
+   * covers the order. An invoice billing one shipment comes through the
+   * dispatch route instead, where the lines are the trip's.
    */
-  const linkedPi = db
-    .prepare('SELECT * FROM proforma_invoices WHERE order_id = ? ORDER BY id LIMIT 1')
-    .get(oid) as Record<string, unknown> | undefined;
-  /**
-   * What the proforma already said, carried forward (2026-09-16, the client
-   * with a new invoice in front of them: *"there are some details that I
-   * filled before, it should be pre filled"*). The order carries only part of
-   * the header — no port of loading, no bank account, no method of dispatch —
-   * and those were typed on the proforma the order was booked from, so the
-   * invoice was asking for them a second time. The order's own field wins
-   * where it has one (it is the later document), the proforma's fills the
-   * blank, and the customer record is the last resort for the parties.
-   */
-  const pi = linkedPi ?? {};
-  const first = (...vals: unknown[]) => String(vals.find((v) => String(v ?? '').trim()) ?? '');
-  res.json({
-    order_id: oid,
-    pi_id: linkedPi?.id ?? null,
-    quotation_id: o.quotation_id,
-    customer_id: o.customer_id,
-    company_id: o.company_id,
-    currency: o.currency,
-    tax_type: o.tax_type,
-    is_export: isExport ? 1 : 0,
-    payment_terms: first(o.payment_terms, pi.payment_terms),
-    inco_terms: first(o.inco_terms, pi.inco_terms),
-    container_count: first(o.container_count, pi.container_count),
-    freight: o.freight,
-    insurance: o.insurance,
-    // The order's own, which already carries the proforma's by the same rule.
-    discount_pct: o.discount_pct ?? 0,
-    discount_flat: o.discount_flat ?? 0,
-    po_number: o.po_number,
-    po_date: o.po_date,
-    port_of_loading: first(pi.port_of_loading),
-    port_of_discharge: first(o.port_of_discharge, pi.port_of_discharge, o.destination),
-    final_destination: first(pi.final_destination, o.destination),
-    method_of_despatch: first(o.transport, pi.method_of_despatch),
-    prepared_by: first(o.spoc, pi.prepared_by),
-    bank_account: first(pi.bank_account),
-    hs_code: first(pi.hs_code),
-    lead_time: first(pi.lead_time),
-    consignee: first(pi.consignee, customer.consignee),
-    notify_party: first(pi.notify_party, customer.notify_party),
-    notify_party_2: first(pi.notify_party_2, customer.notify_party_2),
-    ship_to_name: first(pi.ship_to_name),
-    ship_to_gstin: first(pi.ship_to_gstin),
-    country_of_origin: first(pi.country_of_origin, isExport ? 'India' : ''),
-    quantity_tolerance: first(pi.quantity_tolerance, isExport ? '(±) 10% in value and quantity' : ''),
-    column_config: JSON.parse(String(o.column_config || '{}')),
-    items,
-  });
+  res.json({ ...orderHandoffHeader(o), items });
 });
 
 proformasRouter.post('/', (req: AuthedRequest, res) => {

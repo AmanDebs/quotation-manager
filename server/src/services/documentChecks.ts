@@ -1,5 +1,9 @@
 import { db } from '../db/connection.js';
-import { billedQty, round2 } from './totals.js';
+import { billedQty, round2, piecesOrdered, PIECES_ORDERED_SQL } from './totals.js';
+import { invoiceOrderLine, billedPiecesByOrderLine } from './documentChain.js';
+// The tolerance that holds a lorry, asked rather than restated — the figure
+// that flags an invoice and the figure that refuses a trip must not differ.
+import { OVER_TOLERANCE } from './despatchLimits.js';
 import { fmtNum } from './format.js';
 import { qcBlockError } from './qc.js';
 import { preDispatchDue } from './receivables.js';
@@ -69,6 +73,12 @@ export interface CheckedItem {
   pcs_per_pack?: number | null;
   /** `number | boolean` to match `billedQty`'s own parameter; SQLite gives 0/1. */
   is_charge?: number | boolean | null;
+  /**
+   * The order line a commercial invoice line bills, where it states one
+   * (2026-12-29). Read through `invoiceOrderLine`, never off this directly —
+   * null means "my own position".
+   */
+  order_line?: number | null;
 }
 
 export interface CheckedDoc {
@@ -102,6 +112,18 @@ const billed = (it: CheckedItem): number | null => billedQty({
   pcs_per_pack: it.pcs_per_pack ?? null,
 });
 const goods = (items: CheckedItem[]) => items.filter((it) => !it.is_charge);
+/**
+ * The pieces a line is for, asked of `totals.ts` — the **TypeScript twin of
+ * `PIECES_ORDERED_SQL`**, which is what `billedPiecesByOrderLine` and the order
+ * ceiling beside it are measured with, so the three figures `ci_overbilled`
+ * compares are one rule rather than three. The adapter is only about nulls, as
+ * `billed` above.
+ */
+const pieces = (it: CheckedItem): number => piecesOrdered({
+  qty: it.qty ?? null,
+  unit: it.unit ?? undefined,
+  total_pcs: it.total_pcs ?? null,
+}) ?? 0;
 const isExport = (d: CheckedDoc) => Number(d.row.is_export) === 1;
 
 /**
@@ -253,6 +275,80 @@ const RULES: Rule[] = [
         : `The ${NOUN[d.table]} total is zero — there is nothing to pay.`),
   },
   /* ------------------------------------------------------------- warnings */
+  {
+    /*
+     * **Billing more of a line than the sales order holds** (2026-12-29, the
+     * client having chosen *warn, don't refuse*).
+     *
+     * An order shipped in two containers is billed once per consignment, so
+     * the same order line is billed by more than one invoice — and nothing
+     * anywhere added those up. Two invoices each raised for the whole line, or
+     * a trip's figure typed over by hand, over-billed the buyer with no screen
+     * saying so.
+     *
+     * **A warning, not a block**, which is their answer and the right one: a
+     * genuine over-shipment happens here — Aglo's own standard clause allows
+     * **(±) 10% in value and quantity** — and refusing would stop an invoice
+     * that is correct until somebody went back and corrected the order. The
+     * tolerance is `OVER_TOLERANCE`, asked of `despatchLimits.ts` rather than
+     * restated, so the figure that holds a lorry and the figure that flags an
+     * invoice cannot come to differ.
+     *
+     * In **pieces**, through `billedPiecesByOrderLine` — the order book's own
+     * `billed` figure asked of one order: an invoice line is billed in its own
+     * basis (3,245 per 1000), and comparing that against a piece count read a
+     * fully billed line as 0.1% shipped (2026-09-16).
+     *
+     * Four things it must not flag, each of which would warn on an ordinary
+     * invoice:
+     *
+     * - **An invoice with no order behind it** — nothing to compare against,
+     *   which is silence rather than a fault, the same answer the `qc` and
+     *   `ci_advance` rules give to the same question.
+     * - **A charge line**, which bills money and consumes no order line.
+     * - **A line past the end of the order**, which has no counterpart; the
+     *   variance report already follows that rule about the same mismatch.
+     * - **An order line with no piece count at all** (weight-billed, or
+     *   price-only): there is no figure to be over, and reading 0 as the
+     *   ceiling would flag every such line.
+     *
+     * **This invoice is excluded from what is "already billed"** — the
+     * `exceptDespatchId` / `exceptNoteId` rule — or re-saving an unchanged
+     * invoice would count itself and warn about its own figures.
+     */
+    key: 'ci_overbilled', level: 'warn', tables: ['commercial_invoices'],
+    check: (d) => {
+      const orderId = orderBehind(d);
+      if (!orderId) return null;
+      const ordered = db.prepare(
+        `SELECT ${PIECES_ORDERED_SQL('oi')} AS pcs FROM order_items oi
+          WHERE oi.order_id = ? ORDER BY oi.sort_order, oi.id`
+      ).all(orderId) as { pcs: number }[];
+      const others = billedPiecesByOrderLine(orderId, Number(d.row.id) || null);
+
+      // This invoice's own pieces, folded onto the order lines they bill.
+      const mine = new Map<number, number>();
+      d.items.forEach((it, i) => {
+        if (it.is_charge) return;
+        const line = invoiceOrderLine(it, i);
+        mine.set(line, round2((mine.get(line) ?? 0) + pieces(it)));
+      });
+
+      const over: string[] = [];
+      for (const [line, pcs] of [...mine].sort((a, b) => a[0] - b[0])) {
+        const cap = Number(ordered[line]?.pcs) || 0;
+        if (!cap) continue;                       // past the end, or nothing to be over
+        const total = round2(pcs + (others.get(line) ?? 0));
+        if (total > round2(cap * (1 + OVER_TOLERANCE))) {
+          over.push(`line ${line + 1} (${fmtNum(total)} of ${fmtNum(cap)})`);
+        }
+      }
+      return over.length
+        ? `More is billed than the sales order holds on ${over.join(', ')}`
+          + ' — counting every invoice against it. Correct the quantity, or the order.'
+        : null;
+    },
+  },
   {
     /*
      * **An invoice says when its goods have not passed QC, and no longer

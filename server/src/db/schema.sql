@@ -685,6 +685,18 @@ CREATE TABLE IF NOT EXISTS invoice_items (
   custom3 TEXT NOT NULL DEFAULT '',
   -- Optional photo for this line (base64 data URL); printed on quotations.
   image TEXT NOT NULL DEFAULT '',
+  -- Which **order line** this line bills, stated rather than inferred from its
+  -- own position (2026-12-29). An order shipped in two containers is invoiced
+  -- once per consignment, so a commercial invoice carries only *some* of the
+  -- order's lines and its own positions are no longer the order's — the same
+  -- reason `despatch_items.order_line` and `work_orders.order_line` exist.
+  --
+  -- **Nullable, and NULL means "use my position"**, which is every invoice
+  -- raised before this: `NOT NULL DEFAULT 0` would have an existing row claim
+  -- order line 0 rather than say nothing. Read everywhere through
+  -- `invoiceOrderLine`/`INVOICE_ORDER_LINE_SQL` in `services/documentChain.ts`,
+  -- never off this column directly.
+  order_line INTEGER,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 

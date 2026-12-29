@@ -7,6 +7,7 @@ import { monthsBetween } from './months.js';
 import { round2 } from './totals.js';
 import { LIVE_OK, JOB_START, JOB_END } from './production.js';
 import { BUY_DATES_SQL } from './procurement.js';
+import { INVOICE_ORDER_LINE_SQL } from './documentChain.js';
 import {
   columnWhere, readColumnFilters, facetOver, isColumnOf,
   type ColumnFilterSet, type ColumnSpecs, type Facet, type FacetValue,
@@ -198,10 +199,12 @@ const SQL = `
    * Every invoice line's **position** within its own invoice, worked out once
    * for the whole book.
    *
-   * This is the chain's index rule — an invoice line at position *i* bills the
-   * order line at position *i* — and it is the same \`ROW_NUMBER()\` the
-   * \`lines\` CTE above uses for the other half of the match, which is the
-   * point: one way of saying "which position is this", not two.
+   * Which order line each invoice line bills is \`INVOICE_ORDER_LINE_SQL\` —
+   * the line it **states**, else its own position, which is the same
+   * \`ROW_NUMBER()\` the \`lines\` CTE above uses for the other half of the
+   * match. One way of saying "which line is this", not two: \`sent\` and
+   * \`made\` below read \`di.order_line\` and \`w.order_line\` directly, and
+   * since 2026-12-29 the invoice states its own too.
    *
    * It replaces a correlated subquery that derived the position by **counting
    * each line's predecessors**, which ran once per order line and so scanned
@@ -216,7 +219,7 @@ const SQL = `
     SELECT io.order_id, il.pos, SUM(il.pcs) AS pcs
       FROM (
         SELECT ii.invoice_id,
-               ROW_NUMBER() OVER (PARTITION BY ii.invoice_id ORDER BY ii.sort_order, ii.id) - 1 AS pos,
+               ${INVOICE_ORDER_LINE_SQL('ii')} AS pos,
                ${PIECES_ORDERED_SQL('ii')} AS pcs
           FROM invoice_items ii
       ) il

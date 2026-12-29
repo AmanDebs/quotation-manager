@@ -16,14 +16,13 @@ import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import { allows, requirePermission, type AuthedRequest } from '../middleware/auth.js';
 import { scopeClause, canAccessCustomer, linkError, customerChangeError, raiseForError } from '../middleware/scope.js';
 import { syncOrderStatus } from '../services/orderStatus.js';
-import { returnedQtyByLine } from '../services/creditNotes.js';
 import { syncOrderJobs } from '../services/orderJobs.js';
 import { scheduleJobs, scheduleError, scheduleOrder } from '../services/orderSchedule.js';
 import { notifyJobsRaised, notifyReleased } from '../services/handoffMail.js';
 import { resolveCompanyId } from '../services/companies.js';
 import { listBody, pageRequest } from '../services/pagination.js';
 import { syncProformaOrdered, syncProformaUnordered, alreadyOrderedError,
-  proformaLinkError, proformaUnlinkError, orderProforma,
+  proformaLinkError, proformaUnlinkError, orderProforma, dispatchProgress,
   type LinkOrderRow, type LinkProformaRow } from '../services/documentChain.js';
 import { blockUnapprovedConversion } from '../services/approval.js';
 import { batchesForOrder } from '../services/batch.js';
@@ -56,72 +55,6 @@ interface OrderItemInput extends LineItemInput {
   supplier?: string;
   scheduled_date?: string;
   dispatched_date?: string;
-}
-
-/**
- * How much of this order has actually shipped.
- *
- * Derived, never stored — the same rule the packing list and invoice balance
- * use. Walks every commercial invoice reachable from the order (linked
- * directly, or through a proforma raised from it) and sums invoice lines
- * against order lines **by position**, which is how the carry-forward chain
- * builds them.
- */
-function dispatchProgress(orderId: number, items: { qty: number | null; unit_price: number }[]) {
-  const invoices = db.prepare(
-    `SELECT id FROM commercial_invoices
-     WHERE order_id = ?
-        OR pi_id IN (SELECT id FROM proforma_invoices WHERE order_id = ?)`
-  ).all(orderId, orderId) as { id: number }[];
-
-  const dispatched = items.map(() => 0);
-  for (const inv of invoices) {
-    const invItems = db.prepare(
-      'SELECT qty FROM invoice_items WHERE invoice_id = ? ORDER BY sort_order, id'
-    ).all(inv.id) as { qty: number | null }[];
-    invItems.forEach((it, i) => {
-      if (i < dispatched.length && it.qty != null) dispatched[i] += it.qty;
-    });
-    /*
-     * ...less anything that came back. A **return** credit note takes its
-     * quantities off the line it credits, by the same position rule, so a line
-     * returned in full reads as open again on the Billed figure. (Until
-     * 2026-09-20 the order's *Completed* read this walk too; it reads the
-     * dispatch record now, and a return does not re-open it.)
-     *
-     * An **adjustment** is excluded inside `returnedQtyByLine` rather than
-     * here: it credits money against a line without anything moving, and
-     * counting it would re-open the line for goods still with the buyer.
-     */
-    for (const [i, qty] of returnedQtyByLine(inv.id)) {
-      if (i < dispatched.length) dispatched[i] -= qty;
-    }
-  }
-
-  const perLine = items.map((it, i) => {
-    // Floored: `returnLimitError` caps a return at what the line was billed,
-    // but an invoice edited downwards afterwards could still leave the
-    // subtraction below zero, and "minus 400 pieces dispatched" is true of
-    // nothing.
-    const done = round2(Math.max(0, dispatched[i]));
-    const ordered = it.qty ?? 0;
-    return {
-      qty_dispatched: done,
-      qty_pending: round2(Math.max(0, ordered - done)),
-      dispatched_value: round2(done * it.unit_price),
-    };
-  });
-
-  const orderedValue = round2(items.reduce((s, it) => s + (it.qty ?? 0) * it.unit_price, 0));
-  const dispatchedValue = round2(perLine.reduce((s, l) => s + l.dispatched_value, 0));
-  return {
-    perLine,
-    invoiceCount: invoices.length,
-    dispatched_value: dispatchedValue,
-    pending_value: round2(Math.max(0, orderedValue - dispatchedValue)),
-    fully_dispatched: items.length > 0 && perLine.every((l, i) => (items[i].qty ?? 0) > 0 && l.qty_pending === 0),
-    any_dispatched: perLine.some((l) => l.qty_dispatched > 0),
-  };
 }
 
 /*

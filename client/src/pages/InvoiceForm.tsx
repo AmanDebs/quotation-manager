@@ -145,6 +145,15 @@ export default function InvoiceFormPage() {
   // There is no from_proforma any more: the chain runs proforma → order →
   // invoice, and the order is what an invoice is raised from.
   const fromOrder = search.get('from_order');
+  /*
+   * Billing **one shipment** (2026-12-29, the client: *"A proforma can have
+   * multiple commercial invoice"*). The order's own prefill offers every line
+   * at its full ordered quantity, which is right for an invoice covering the
+   * order and wrong for one covering a container — so a trip has a prefill of
+   * its own, whose lines are what actually went and which state the order line
+   * each bills.
+   */
+  const fromDespatch = search.get('from_despatch');
 
   const customers = useCustomerBook();
   const { data: settings } = useQuery({ queryKey: ['settings'], queryFn: () => api.get<Settings>('/api/settings') });
@@ -158,6 +167,8 @@ export default function InvoiceFormPage() {
 
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [prefilled, setPrefilled] = useState(false);
+  // The trip's own reference, for the subtitle — not a field on the invoice.
+  const [tripNumber, setTripNumber] = useState('');
   /*
    * Which packing rows carry a figure somebody typed, by row and by column
    * — the box count as well as the two weights (2026-09-17: *"Package should
@@ -369,9 +380,30 @@ export default function InvoiceFormPage() {
     });
   }, [isNew, fromOrder, prefilled]);
 
+  // The same header, from the same endpoint's own helper on the server, with
+  // the trip's lines in place of the order's. `despatch_id` is held aside from
+  // the draft: it is not a column on the invoice, it is which trip to link
+  // back to once this is saved.
+  useEffect(() => {
+    if (!isNew || !fromDespatch || prefilled) return;
+    api.get<Partial<Draft> & { items?: LineItem[]; despatch_number?: string }>(
+      `/api/invoices/prefill/from-despatch/${fromDespatch}`
+    ).then((p) => {
+      const { column_config, despatch_id: _d, despatch_number, ...rest } = p as Record<string, unknown>;
+      setTripNumber(String(despatch_number ?? ''));
+      setDraft((d) => ({
+        ...d,
+        ...(rest as Partial<Draft>),
+        column_config: hasColumnPrefs(column_config as ColumnConfig) ? (column_config as ColumnConfig) : d.column_config,
+        customer_id: (p.customer_id as number) ?? d.customer_id,
+      }));
+      setPrefilled(true);
+    });
+  }, [isNew, fromDespatch, prefilled]);
+
   // Arriving from the export/domestic dialog.
   useEffect(() => {
-    if (!isNew || fromOrder) return;
+    if (!isNew || fromOrder || fromDespatch) return;
     const type = search.get('type');
     const customer = search.get('customer');
     if (!type && !customer) return;
@@ -383,7 +415,7 @@ export default function InvoiceFormPage() {
       country_of_origin: isExport ? 'India' : d.country_of_origin,
       customer_id: customer ? Number(customer) : d.customer_id,
     }));
-  }, [isNew, fromOrder, search]);
+  }, [isNew, fromOrder, fromDespatch, search]);
 
   useEffect(() => {
     if (!isNew || !draft.customer_id || customers.length === 0 || prefilled) return;
@@ -421,6 +453,25 @@ export default function InvoiceFormPage() {
       markSaved();
       queryClient.invalidateQueries({ queryKey: ['invoices'] });
       queryClient.invalidateQueries({ queryKey: ['invoice', String(inv.id)] });
+      /*
+       * Close the loop: `despatches.invoice_id` is what says this trip is
+       * billed, and the Receivables tracker and the register's *unbilled* count
+       * both read it. Through the existing sea-leg PATCH, which already guards
+       * that the invoice is the same customer's — no new route.
+       *
+       * Fired and not awaited, and a failure is not surfaced: the invoice is
+       * saved either way, and the trip can still be linked by hand from the
+       * tracker's own Revise dialog. Refusing to navigate over it would leave
+       * somebody on a form for a document that already exists.
+       */
+      if (isNew && fromDespatch) {
+        api.patch(`/api/despatches/${fromDespatch}/sea-leg`, { invoice_id: inv.id })
+          .then(() => {
+            queryClient.invalidateQueries({ queryKey: ['despatches'] });
+            queryClient.invalidateQueries({ queryKey: ['order'] });
+          })
+          .catch(() => {});
+      }
       if (isNew) navigate(`/invoices/${inv.id}`, { replace: true });
     },
   });
@@ -552,7 +603,11 @@ export default function InvoiceFormPage() {
     <div className="mx-auto max-w-7xl">
       <PageHeader
         title={isNew ? 'New Commercial Invoice' : existing!.number}
-        subtitle={isNew ? (fromOrder ? 'Pre-filled from the order — adjust final quantities and save' : undefined) : existing!.customer_name}
+        subtitle={isNew
+          ? fromDespatch
+            ? `Billing dispatch ${tripNumber || `#${fromDespatch}`} — the quantities are what went on it`
+            : fromOrder ? 'Pre-filled from the order — adjust final quantities and save' : undefined
+          : existing!.customer_name}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {!isNew && <StatusBadge status={existing!.status} />}

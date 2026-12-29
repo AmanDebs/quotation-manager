@@ -530,6 +530,14 @@ const DESPATCH_FILTERS: ColumnFilterSpec[] = [
 export default function DespatchesPage() {
   const can = useCan();
   const canWrite = can('dispatch', 'full');
+  /*
+   * Raising the invoice is the invoice function's, not dispatch's: under the
+   * 2026-09-10 matrix Logistics reads this register and holds `invoice: full`
+   * too (2026-10-19, so the handoff mail could ask them to raise it), while
+   * Sales holds `dispatch: view` for tracking and may invoice. The two cells
+   * are genuinely different questions, so they are asked separately.
+   */
+  const canInvoice = can('invoice', 'full');
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   // Recording is a page (`/despatches/new?order=N`); a new trip starts here by
@@ -795,9 +803,36 @@ export default function DespatchesPage() {
                     <td className="py-2 pr-3 text-right tabular-nums">{pieces ? fmtQty(pieces) : '—'}</td>
                     <td className="py-2 pr-3 text-right tabular-nums">{boxes ? fmtQty(boxes) : '—'}</td>
                     <td className="py-2 pr-3">
+                      {/*
+                        * An unbilled trip is where the next invoice is raised
+                        * from (2026-12-29): an order shipped in two containers
+                        * is billed once per consignment, and the trip already
+                        * knows exactly what went — `despatch_items` carries the
+                        * pieces, the boxes and the order line each is against.
+                        *
+                        * In this cell rather than a column of its own: the
+                        * register is already thirteen columns and scrolls
+                        * inside its card below 1680, and *not billed* is
+                        * precisely the state the press acts on.
+                        *
+                        * Drawn only where the save would succeed — `invoice:
+                        * full`, and an **export** order, `POST /invoices`
+                        * refusing a domestic one outright.
+                        */}
                       {d.invoice_number
                         ? <span className="text-slate-600">{d.invoice_number}</span>
-                        : <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">not billed</span>}
+                        : canInvoice && d.is_export
+                          ? (
+                            <Button
+                              variant="ghost"
+                              className="px-2 py-0.5 text-xs"
+                              title="Raise a commercial invoice for this shipment — the lines come from what went on it"
+                              onClick={() => navigate(`/invoices/new?from_despatch=${d.id}`)}
+                            >
+                              Raise invoice
+                            </Button>
+                          )
+                          : <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">not billed</span>}
                     </td>
                     {/* The document that went with the lorry, reprintable from
                         the register as well as from the order it belongs to. */}

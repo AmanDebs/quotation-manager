@@ -24,6 +24,16 @@ export interface LineItemInput {
    * any total.
    */
   is_charge?: number | boolean;
+  /**
+   * Which **order line** this line bills — commercial invoices only, and only
+   * where it is stated (2026-12-29). Null everywhere else, which reads as
+   * "my own position"; see `invoiceOrderLine` in `services/documentChain.ts`.
+   *
+   * Carried here rather than handled by the route so `computeTotals` passes it
+   * through with the rest of the line (it spreads its input), which is what
+   * lets `saveItems` write it off the computed row like every other column.
+   */
+  order_line?: number | null;
 }
 
 export interface ComputedItem extends LineItemInput {

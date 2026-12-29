@@ -3,7 +3,7 @@ import { db, transaction } from '../db/connection.js';
 import { nextNumber, exportChangeError, numberInUseError } from '../services/numbering.js';
 import { packedLimitError, packedRowsByList, billedLinesOf, type PackedSet } from '../services/packing.js';
 import { exportOnlyInvoice } from '../services/permissions.js';
-import { clampDiscountFlat, clampDiscountPct, computeTotals, round2, type LineItemInput } from '../services/totals.js';
+import { clampDiscountFlat, clampDiscountPct, computeTotals, round2, piecesOrdered, piecesPerBillingUnitOf, type LineItemInput } from '../services/totals.js';
 import { allows, type AuthedRequest } from '../middleware/auth.js';
 import { scopeClause, canAccessCustomer, linkError, customerChangeError, raiseForError } from '../middleware/scope.js';
 import { resolveCompanyId, foreignBankError } from '../services/companies.js';
@@ -11,6 +11,7 @@ import { syncOrderStatus } from '../services/orderStatus.js';
 import { submit, decide, resetApprovalOnEdit, blockUnapprovedTransition , mayApprove } from '../services/approval.js';
 import { incompleteError, checkDocument } from '../services/documentChecks.js';
 import { invoiceReceivable } from '../services/receivables.js';
+import { invoiceOrderLine, orderHandoffHeader, billedPiecesByOrderLine } from '../services/documentChain.js';
 import { syncInvoiceStatus, syncInvoicesForProforma } from '../services/invoiceStatus.js';
 import { listBody } from '../services/pagination.js';
 import { searchClause } from '../services/search.js';
@@ -129,7 +130,9 @@ function getFull(id: number, req?: AuthedRequest) {
    * Quantity variance against the source proforma — the 10% clause — computed
    * here for the client to show.
    *
-   * **Matched by position**, the index-matching rule the whole chain uses:
+   * **Matched by the order line each invoice line bills** (`invoiceOrderLine`),
+   * which is the line it states, else its own position — the index-matching
+   * rule the whole chain uses:
    * `syncPackingList()` rewrites packing rows by index, `dispatchProgress()`
    * sums invoice lines by index, and `orderLines.ts` reproduces the same rule
    * in SQL. This used to match on `description` instead, which meant editing
@@ -145,14 +148,21 @@ function getFull(id: number, req?: AuthedRequest) {
    * `pi_description` rides along so the screen can say when the two lines at
    * one position are not describing the same thing — index matching is an
    * assumption, and this is where it would show.
+   *
+   * Reading an **order** line number into `pi_items` is sound for the same
+   * reason: the order is prefilled from the proforma, so the two documents'
+   * positions are the same by construction, which is what this check has
+   * assumed since it was written. On a part invoice it is strictly better — a
+   * line billing order line 3 is compared against proforma line 3 rather than
+   * against whatever sat where it happens to appear.
    */
   if (inv.pi_id) {
     const piItems = db.prepare(
       'SELECT description, qty, is_charge FROM pi_items WHERE pi_id = ? ORDER BY sort_order, id'
     ).all(Number(inv.pi_id)) as { description: string; qty: number | null; is_charge: number }[];
 
-    inv.variance = (inv.items as { description: string; qty: number | null; is_charge: number }[])
-      .map((it, i) => ({ it, pi: piItems[i] }))
+    inv.variance = (inv.items as { description: string; qty: number | null; is_charge: number; order_line: number | null }[])
+      .map((it, i) => ({ it, pi: piItems[invoiceOrderLine(it, i)] }))
       .filter(({ it, pi }) =>
         // An invoice line past the end of the proforma has nothing to compare
         // against; so does one where either side is a charge.
@@ -425,18 +435,38 @@ function packedSets(invoiceId: number, lists: PackingListInput[] | undefined): P
   }));
 }
 
+/**
+ * The order line a saved line states, cleaned.
+ *
+ * A non-negative whole number or nothing: anything else is a value no reader
+ * could place, and writing it would quietly credit the wrong line — the same
+ * refusal `uniqueIds` makes about a malformed id, read for a column.
+ */
+function orderLineOf(it: LineItemInput): number | null {
+  if (it.order_line == null) return null;
+  const n = Number(it.order_line);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 function saveItems(invoiceId: number, items: LineItemInput[], taxType: 'none' | 'cgst_sgst' | 'igst', freight: number, insurance: number, currency: string, discountPct = 0, discountFlat = 0) {
   const totals = computeTotals(items, taxType, freight, insurance, currency, 0, discountPct, discountFlat);
   db.prepare('DELETE FROM invoice_items WHERE invoice_id = ?').run(invoiceId);
   const ins = db.prepare(
-    `INSERT INTO invoice_items (invoice_id, product_id, description, hsn_code, qty, unit, unit_price, tax_pct, amount, color, packs, pcs_per_pack, total_pcs, qty_20ft, qty_40ft, is_charge, custom1, custom2, custom3, image, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO invoice_items (invoice_id, product_id, description, hsn_code, qty, unit, unit_price, tax_pct, amount, color, packs, pcs_per_pack, total_pcs, qty_20ft, qty_40ft, is_charge, custom1, custom2, custom3, image, order_line, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   totals.items.forEach((it, i) =>
     ins.run(invoiceId, it.product_id ?? null, it.description, it.hsn_code ?? '', it.qty ?? null, it.unit ?? 'unit', it.unit_price, it.tax_pct ?? 0, it.amount,
       it.color ?? '', it.packs ?? null, it.pcs_per_pack ?? null, it.total_pcs ?? null,
       it.qty_20ft ?? null, it.qty_40ft ?? null, it.is_charge ? 1 : 0,
-      it.custom1 ?? '', it.custom2 ?? '', it.custom3 ?? '', it.image ?? '', i)
+      it.custom1 ?? '', it.custom2 ?? '', it.custom3 ?? '', it.image ?? '',
+      /*
+       * Which order line this bills, where the line says. A body that says
+       * nothing writes NULL, which reads as "my own position" — so every
+       * invoice raised from the order, and every one already on file, behaves
+       * exactly as it did. Only a part-shipment prefill states one.
+       */
+      orderLineOf(it), i)
   );
   db.prepare('UPDATE commercial_invoices SET discount_amount = ?, subtotal = ?, tax_total = ?, grand_total = ? WHERE id = ?').run(
     totals.discount_amount, totals.subtotal, totals.tax_total, totals.grand_total, invoiceId
@@ -649,6 +679,101 @@ invoicesRouter.get('/facet', (req: AuthedRequest, res) => {
   return res.json(facetOver(sql, params, INVOICE_FILTERABLE[column].sql, {
     search: String(req.query.search ?? ''),
   }));
+});
+
+/**
+ * **A draft invoice for one shipment** — the trip's own lines, ready to save
+ * (2026-12-29, the client: *"A proforma can have multiple commercial
+ * invoice"*, and over the two shapes put to them, *one invoice per shipment*).
+ *
+ * An order shipped in two containers is billed once per consignment, because a
+ * commercial invoice clears customs for *that* consignment. Raised from the
+ * order, the only prefill there was offered every line at its **full ordered
+ * quantity** with nothing netted off, so a part invoice meant cutting every
+ * line down by hand — and the first one somebody raised billed the whole order
+ * by accident.
+ *
+ * The trip is the right source because it already knows exactly what went:
+ * `despatch_items` carries one row per order line shipped, with the pieces, the
+ * boxes, and the `order_line` it is against. So this is a **translation, not a
+ * calculation** — nothing here decides how much to bill.
+ *
+ * The carry-forward pattern every conversion here follows: a GET that writes
+ * nothing, returning a payload the form saves normally. **Declared above
+ * `/:id`**, or Express reads "prefill" as an invoice id.
+ *
+ * Four things worth knowing:
+ *
+ * - **The header is `orderHandoffHeader`**, shared with the order's own
+ *   prefill rather than restated — including the backwards walk to `pi_id`,
+ *   without which this invoice would be allocated none of the proforma's
+ *   advance and would skip the variance check.
+ * - **Each line states its `order_line`.** That is what makes a part invoice
+ *   land on the right order lines at all; see `invoiceOrderLine`.
+ * - **A piece basis is left to `billedQty`**: the pieces go in `total_pcs` and
+ *   `qty` is left null, so the billing quantity is derived from them exactly as
+ *   it is anywhere else. A weight basis has no piece count to derive from, so
+ *   the trip's own figure is taken as the quantity — which is what the person
+ *   recording the trip typed for that line.
+ * - **A line the order no longer has is skipped**, the way the challan skips
+ *   one: an order can be edited after a lorry has left, and a line with no
+ *   counterpart has no price or description to bill.
+ */
+invoicesRouter.get('/prefill/from-despatch/:despatchId', (req: AuthedRequest, res) => {
+  const did = Number(req.params.despatchId);
+  const trip = db.prepare('SELECT * FROM despatches WHERE id = ?').get(did) as Record<string, unknown> | undefined;
+  if (!trip) return res.status(404).json({ error: 'Dispatch not found' });
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(trip.order_id)) as Record<string, unknown> | undefined;
+  // Scoped through the trip's order, like every other read that hangs off one.
+  // 404 rather than 403, so an id cannot be probed for.
+  if (!o || !canAccessCustomer(req, Number(o.customer_id))) return res.status(404).json({ error: 'Dispatch not found' });
+
+  const orderItems = db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY sort_order, id')
+    .all(Number(o.id)) as Record<string, unknown>[];
+  const tripItems = db.prepare('SELECT * FROM despatch_items WHERE despatch_id = ? ORDER BY sort_order, id')
+    .all(did) as Record<string, unknown>[];
+
+  /*
+   * What every **other** invoice on this order has already billed, per order
+   * line, in pieces — so the form can say what is left rather than keep its own
+   * copy of the rule. The trip being billed is not excluded: it may already
+   * have an invoice (this endpoint is also how one is re-raised), and what that
+   * invoice billed is a real figure the next one has to see.
+   */
+  const billed = billedPiecesByOrderLine(Number(o.id));
+
+  const items = tripItems.map((t) => {
+    const line = Number(t.order_line) || 0;
+    const ol = orderItems[line];
+    if (!ol) return null;
+    const per = piecesPerBillingUnitOf(ol as never);
+    const pcs = t.qty == null ? null : Number(t.qty);
+    return {
+      product_id: ol.product_id, description: ol.description, hsn_code: ol.hsn_code,
+      unit: ol.unit, unit_price: ol.unit_price, tax_pct: ol.tax_pct,
+      color: ol.color, pcs_per_pack: ol.pcs_per_pack,
+      qty_20ft: ol.qty_20ft, qty_40ft: ol.qty_40ft,
+      is_charge: 0,
+      // The boxes the trip itself recorded, not a figure scaled from the order:
+      // what went on the lorry is counted, and the register has the count.
+      packs: t.packs == null ? null : Number(t.packs),
+      qty: per ? null : pcs,
+      total_pcs: per ? pcs : null,
+      order_line: line,
+      // For the form alone — what this order line holds and what is already
+      // billed of it. Not stored, and recomputed on every read.
+      ordered_pcs: piecesOrdered(ol as never),
+      already_billed: billed.get(line) ?? 0,
+    };
+  }).filter(Boolean);
+
+  res.json({
+    ...orderHandoffHeader(o),
+    despatch_id: did,
+    despatch_number: String(trip.challan_no || trip.cn_no || ''),
+    lot_no: String(trip.bl_no || ''),
+    items,
+  });
 });
 
 invoicesRouter.get('/:id', (req: AuthedRequest, res) => {
