@@ -80,11 +80,25 @@ const builders = {
    */
   coa: {
     build: buildCoaPdf, table: 'batches', approvable: false, fn: 'qc',
-    partySql: `SELECT b.coa_no AS number, o.customer_id, c.name AS party_name
+    /*
+     * **All LEFT, since 2026-12-29**: a lot may be a delivery of bought-in
+     * goods, which has no job and — where the purchase was not back-to-back —
+     * no customer either. Inner joins answered no row for such a lot, and the
+     * route reads that as *not found*, so a traded certificate could not be
+     * printed at all. A null customer is scoped as group-wide, which is right:
+     * there is no buyer on such a row to keep it from.
+     */
+    partySql: `SELECT b.coa_no AS number, o.customer_id, COALESCE(c.name, '') AS party_name
                  FROM batches b
-                 JOIN work_orders w ON w.id = b.work_order_id
-                 JOIN orders o ON o.id = w.order_id
-                 JOIN customers c ON c.id = o.customer_id
+                 LEFT JOIN work_orders w ON w.id = b.work_order_id
+                 LEFT JOIN po_receipts r ON r.id = b.po_receipt_id
+                 LEFT JOIN (
+                   SELECT po_id, order_id,
+                          ROW_NUMBER() OVER (PARTITION BY po_id ORDER BY sort_order, id) - 1 AS pos
+                     FROM po_items
+                 ) pi ON pi.po_id = r.po_id AND pi.pos = r.po_line
+                 LEFT JOIN orders o ON o.id = COALESCE(w.order_id, pi.order_id)
+                 LEFT JOIN customers c ON c.id = o.customer_id
                 WHERE b.id = ?`,
   },
   challan: {

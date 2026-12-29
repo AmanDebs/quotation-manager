@@ -1358,7 +1358,12 @@ CREATE INDEX IF NOT EXISTS idx_customer_color_items_color ON customer_color_item
 /* One inspection of a job: a few pieces off the machine, measured. */
 CREATE TABLE IF NOT EXISTS qc_checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  work_order_id INTEGER NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+  -- The job inspected -- or **nothing**, where this is the arrival inspection
+  -- of goods bought in (2026-12-29). Such a check is always a *final* one, so
+  -- it names its lot through `batch_id` below and reaches the delivery from
+  -- there; it needs no column of its own. NOT NULL until then, relaxed by
+  -- `relaxNotNull` in `db/connection.ts` for the reason `batches` was.
+  work_order_id INTEGER REFERENCES work_orders(id) ON DELETE CASCADE,
   -- Naming a batch is what makes a check a **final** one: the spec's two
   -- levels are in-process (shift-wise, against the job) and final (against a
   -- completed lot, the check a COA is issued on). One nullable column carries
@@ -1524,8 +1529,27 @@ CREATE INDEX IF NOT EXISTS idx_work_orders_order ON work_orders(order_id);
 CREATE TABLE IF NOT EXISTS batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   number TEXT NOT NULL,
-  work_order_id INTEGER NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
-  -- When the run started. Its output is dated per shift entry.
+  /*
+   * The job that made this lot -- or, since 2026-12-29, **nothing**, where the
+   * lot is a delivery of goods bought in rather than made here and
+   * `po_receipt_id` below names it instead. Exactly one of the two is set.
+   *
+   * It was NOT NULL until then, which is why a traded line could not be
+   * certified at all: `made_here = 0` raises no job, so there was nothing for
+   * a batch to hang off. `relaxNotNull` in `db/connection.ts` rebuilds the
+   * table on an existing database; see the note there for why that is the
+   * second non-additive migration in this project and how it is guarded.
+   *
+   * **Every reader that joins `work_orders` INNER therefore ignores a traded
+   * lot by construction** -- the dispatch gate, the invoice gate, rework and
+   * scrap, credit-note returns -- which is exactly the behaviour chosen when
+   * this landed: the certificate is paper for the buyer and gates nothing.
+   */
+  work_order_id INTEGER REFERENCES work_orders(id) ON DELETE CASCADE,
+  -- The delivery this lot is, where it was bought in. See work_order_id above.
+  po_receipt_id INTEGER REFERENCES po_receipts(id) ON DELETE CASCADE,
+  -- When the run started, or the goods arrived. A made lot's output is dated
+  -- per shift entry; a bought-in one's quantity is the receipt's.
   date TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
   -- The Certificate of Analysis. Blank until a final check has passed and

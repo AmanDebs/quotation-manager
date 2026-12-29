@@ -384,6 +384,42 @@ export function checksForWorkOrder(workOrderId: number): QcCheck[] {
   return checksForWorkOrders([workOrderId]).get(workOrderId) ?? [];
 }
 
+/**
+ * The same, keyed by **lot** rather than by job (2026-12-29).
+ *
+ * A lot opened against a delivery of bought-in goods has no work order, so
+ * there is nothing for `checksForWorkOrders` to key on — but its check names
+ * the lot, which is what a *final* check always does. Decorated by the same
+ * `decorate`, so there is one definition of a pass whichever side the lot
+ * came from.
+ */
+export function checksForBatches(batchIds: number[]): Map<number, QcCheck[]> {
+  const out = new Map<number, QcCheck[]>();
+  if (!batchIds.length) return out;
+  const checks = db.prepare(
+    `SELECT * FROM qc_checks WHERE batch_id IN (${batchIds.map(() => '?').join(',')})
+     ORDER BY date, id`
+  ).all(...(batchIds as never[])) as Record<string, unknown>[];
+  if (!checks.length) return out;
+  const results = db.prepare(
+    `SELECT * FROM qc_results WHERE check_id IN (${checks.map(() => '?').join(',')})
+     ORDER BY sort_order, id`
+  ).all(...(checks.map((c) => c.id) as never[])) as unknown as QcResult[];
+  const byCheck = new Map<number, QcResult[]>();
+  for (const r of results) {
+    const list = byCheck.get(r.check_id) ?? [];
+    list.push(r);
+    byCheck.set(r.check_id, list);
+  }
+  for (const c of checks) {
+    const b = Number(c.batch_id);
+    const list = out.get(b) ?? [];
+    list.push(decorate(c, byCheck.get(Number(c.id)) ?? []));
+    out.set(b, list);
+  }
+  return out;
+}
+
 export interface QcSummary {
   /** False when the product has no parameters — no opinion, not a pass. */
   has_spec: boolean;

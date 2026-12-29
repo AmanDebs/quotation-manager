@@ -9,7 +9,7 @@ import {
   DownloadButton, SegmentedTabs, ExportTabs, TH_CLASS,
 } from '../components/ui';
 import { useCan } from '../App';
-import type { ReadyLine, UnspecifiedProduct } from '../types';
+import type { ReadyLine, UnspecifiedProduct, GoodsInRow } from '../types';
 import { fmtQty } from '../lib/format';
 import { fmtDate } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
@@ -501,9 +501,23 @@ function Pending() {
       rows: ReadyLine[]; uncertified: ReadyLine[]; unspecified: UnspecifiedProduct[]; pending: number;
     }>(`/api/work-orders/qc-pending${trade ? `?export=${trade}` : ''}`),
   });
+  /*
+   * **Deliveries waiting to be inspected on arrival** (2026-12-29). Its own
+   * query rather than a fourth key on the one above: it is a different record
+   * — purchase receipts, not sales order lines — and asking the server for
+   * both in one answer would be joining two questions that narrow
+   * differently. The export filter is deliberately not sent: a delivery is
+   * bought, and which book it was bought for is the *sales* order's flag,
+   * which a purchase against the factory-wide shortfall does not have at all.
+   */
+  const { data: arrivals } = useQuery({
+    queryKey: ['goods-in'],
+    queryFn: () => api.get<GoodsInRow[]>('/api/work-orders/goods-in'),
+  });
   const rows = data?.rows ?? [];
   const uncertified = data?.uncertified ?? [];
   const unspecified = data?.unspecified ?? [];
+  const incoming = arrivals ?? [];
   if (isPending) return <div className="py-8 text-center text-sm text-slate-400">Loading…</div>;
 
   /*
@@ -644,10 +658,13 @@ function Pending() {
     </table>
   );
 
-  if (!rows.length && !uncertified.length && !unspecified.length) {
+  // **Including the arrivals** (2026-12-29): without them this said *nothing
+  // to certify* over a queue of deliveries waiting to be inspected, which a
+  // render caught the first time the page was drawn with one.
+  if (!rows.length && !uncertified.length && !unspecified.length && !incoming.length) {
     return (
       <Card>
-        <EmptyState message="Nothing to certify. Every line that has been made is on a certificate, and every product that has been made has a specification to certify it against." />
+        <EmptyState message="Nothing to certify. Every line that has been made is on a certificate, every product that has been made has a specification to certify it against, and nothing bought in is waiting to be inspected." />
       </Card>
     );
   }
@@ -728,6 +745,95 @@ function Pending() {
                         )}
                       >
                         Write the specification
+                      </Button>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
+
+      {/*
+        **Goods bought in, waiting to be inspected on arrival** (2026-12-29,
+        the client, asked how to produce a COA for a traded item: *"Let's do
+        inspect on arrival with our own COA"*).
+
+        A separate card rather than a fourth column on the tables above,
+        because a row here is a **delivery** rather than a sales order line:
+        it has a supplier and an arrival date, and it may have no sales order
+        at all where the goods were bought against the factory-wide shortfall.
+
+        A product with **no specification is not listed** — the rule that kept
+        bought-in lines off this queue in the first place, since listing them
+        would ask Quality to write tolerances for every traded item in the
+        catalogue.
+      */}
+      {incoming.length > 0 && (
+        <Card title="Arrived and not inspected" className="overflow-x-auto">
+          {/* Capped: three sentences across the full 1412 is one unreadable
+              line, which the first render of this card showed. */}
+          <p className="mb-2 max-w-3xl text-xs text-slate-500">
+            Bought in rather than made here, so there is no job behind them — the delivery is the lot,
+            and one press records the inspection and issues the certificate. Nothing is held up by
+            this: a traded line ships and invoices whether or not it carries one.
+          </p>
+          <table className="w-full text-sm">
+            <thead>
+              <tr className={TH_CLASS}>
+                <th className="pb-2 pr-3">Arrived</th>
+                <th className="pb-2 pr-3">Product</th>
+                <th className="pb-2 pr-3">Colour</th>
+                <th className="pb-2 pr-3">From</th>
+                <th className="pb-2 pr-3">Purchase</th>
+                <th className="pb-2 pr-3">For</th>
+                <th className="pb-2 pr-3 text-right">Quantity</th>
+                {mayInspect && <th className="pb-2" />}
+              </tr>
+            </thead>
+            <tbody>
+              {incoming.map((r) => (
+                <tr key={r.receipt_id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50">
+                  <td className="whitespace-nowrap py-2 pr-3">{fmtDate(r.date)}</td>
+                  <td className="max-w-[16rem] truncate py-2 pr-3" title={r.product_name}>{r.product_name}</td>
+                  <td className="whitespace-nowrap py-2 pr-3 text-slate-500">
+                    {r.color || <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="max-w-[12rem] truncate py-2 pr-3 text-slate-500" title={r.supplier_name}>
+                    {r.supplier_name || <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="whitespace-nowrap py-2 pr-3">
+                    <Link to={`/purchase-orders/${r.po_id}`} className="text-brand-700 hover:underline">
+                      {r.po_number}
+                    </Link>
+                  </td>
+                  {/*
+                    Blank where the purchase names no sales order — bought
+                    against the shortfall rather than for anybody. An absence,
+                    not a fault, so an em-dash rather than a blank cell.
+                  */}
+                  <td className="max-w-[14rem] truncate py-2 pr-3 text-slate-500" title={r.customer_name}>
+                    {r.order_id
+                      ? <Link to={`/orders/${r.order_id}`} className="text-brand-700 hover:underline">{r.customer_name || r.order_number}</Link>
+                      : (
+                        <span className="text-slate-300" title="Bought against the factory-wide shortfall rather than for one order">
+                          —
+                        </span>
+                      )}
+                  </td>
+                  <td className="whitespace-nowrap py-2 pr-3 text-right font-medium tabular-nums">
+                    {r.qty_pcs == null
+                      ? <span className="text-slate-300" title="This purchase line is billed by weight, so nothing on it says how many pieces arrived">—</span>
+                      : fmtQty(r.qty_pcs)}
+                  </td>
+                  {mayInspect && (
+                    <td className="whitespace-nowrap py-2 text-right">
+                      <Button
+                        variant="secondary"
+                        onClick={() => navigate(`/goods-in/${r.receipt_id}/certify`)}
+                      >
+                        Certify
                       </Button>
                     </td>
                   )}

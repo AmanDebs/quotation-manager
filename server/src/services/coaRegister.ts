@@ -1,5 +1,6 @@
 import { db } from '../db/connection.js';
 import { scopeClause } from '../middleware/scope.js';
+import { RECEIPT_PCS_SQL } from './procurement.js';
 import { certifiedSql } from './qc.js';
 import type { CoaExtra } from './batch.js';
 import type { AuthedRequest } from '../middleware/auth.js';
@@ -86,7 +87,7 @@ const coaSql = `
          -- the lot by the same rule batch_id above does.
          (SELECT bb.work_order_id FROM batches bb
             JOIN work_orders ww ON ww.id = bb.work_order_id
-           WHERE bb.coa_no = b.coa_no AND ww.company_id = w.company_id
+           WHERE bb.coa_no = b.coa_no AND ww.company_id = COALESCE(w.company_id, po.company_id)
            ORDER BY bb.id LIMIT 1) AS work_order_id,
          COUNT(*) AS lots,
          GROUP_CONCAT(b.number, ', ') AS batch_numbers,
@@ -104,17 +105,42 @@ const coaSql = `
          -- which is also what decides whether the cell can be a link.
          COALESCE(GROUP_CONCAT(DISTINCT w.number), '') AS work_order_numbers,
          COUNT(DISTINCT w.id) AS jobs,
-         COALESCE(GROUP_CONCAT(DISTINCT COALESCE(NULLIF(p.name, ''), w.description)), '') AS products,
-         COALESCE(SUM((SELECT COALESCE(SUM(pe.qty_ok), 0) FROM production_entries pe
-                        WHERE pe.batch_id = b.id)), 0) AS qty,
+         COALESCE(GROUP_CONCAT(DISTINCT COALESCE(NULLIF(p.name, ''), w.description, pi.description)), '') AS products,
+         -- What the certificate covers: a made lot's live output, or a
+         -- bought-in one's arrival. Per lot, not joined in, or the group
+         -- would multiply — and RECEIPT_PCS_SQL rather than a third reading
+         -- of how a purchase line converts to pieces.
+         COALESCE(SUM(COALESCE(
+           NULLIF((SELECT COALESCE(SUM(pe.qty_ok), 0) FROM production_entries pe
+                    WHERE pe.batch_id = b.id), 0),
+           ${RECEIPT_PCS_SQL('pi', 'r')}, 0)), 0) AS qty,
          MAX(CASE WHEN EXISTS (SELECT 1 FROM despatch_batches dbx WHERE dbx.batch_id = b.id)
                   THEN 1 ELSE 0 END) AS shipped,
          MAX(CASE WHEN b.coa_status = 'draft' THEN 1 ELSE 0 END) AS draft
     FROM batches b
-    JOIN work_orders w ON w.id = b.work_order_id
-    JOIN orders o ON o.id = w.order_id
-    JOIN customers c ON c.id = o.customer_id
-    LEFT JOIN products p ON p.id = w.product_id
+    /*
+     * **All LEFT, since 2026-12-29**, because a lot may be a delivery of
+     * bought-in goods rather than a run: it has no job, no sales order where
+     * the purchase was not back-to-back, and therefore no customer. Inner
+     * joins hid every such certificate from its own register — which is the
+     * one place somebody looks for it.
+     *
+     * The product and the sales order are taken from whichever side the lot
+     * came from; the **work order cell is simply blank** on a traded row, the
+     * absence rule this register already follows.
+     */
+    LEFT JOIN work_orders w ON w.id = b.work_order_id
+    LEFT JOIN po_receipts r ON r.id = b.po_receipt_id
+    LEFT JOIN (
+      SELECT po_id, product_id, description, order_id,
+             qty, unit, total_pcs, pcs_per_pack,
+             ROW_NUMBER() OVER (PARTITION BY po_id ORDER BY sort_order, id) - 1 AS pos
+        FROM po_items
+    ) pi ON pi.po_id = r.po_id AND pi.pos = r.po_line
+    LEFT JOIN purchase_orders po ON po.id = r.po_id
+    LEFT JOIN orders o ON o.id = COALESCE(w.order_id, pi.order_id)
+    LEFT JOIN customers c ON c.id = o.customer_id
+    LEFT JOIN products p ON p.id = COALESCE(w.product_id, pi.product_id)
     LEFT JOIN users u ON u.id = b.coa_issued_by`;
 
 /**
@@ -139,7 +165,10 @@ export function coaWhere(req: AuthedRequest) {
    */
   const where: string[] = ["b.coa_no <> ''"];
   const params: unknown[] = [];
-  if (scope.sql) { where.push(scope.sql); params.push(...scope.params); }
+  // A traded lot bought against the factory-wide shortfall has no customer
+  // to scope on — nothing on such a row belongs to one, and hiding it would
+  // hide a certificate from the person who issued it.
+  if (scope.sql) { where.push(`(o.customer_id IS NULL OR ${scope.sql})`); params.push(...scope.params); }
 
   const eq = (key: string, col: string) => {
     if (req.query[key]) { where.push(`${col} = ?`); params.push(Number(req.query[key])); }
@@ -198,7 +227,7 @@ export function coaWhere(req: AuthedRequest) {
 
   return {
     sql: `${coaSql} WHERE ${where.join(' AND ')}
-          GROUP BY b.coa_no, w.company_id ${having}`,
+          GROUP BY b.coa_no, COALESCE(w.company_id, po.company_id) ${having}`,
     params,
   };
 }

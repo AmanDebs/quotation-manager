@@ -1,6 +1,6 @@
 import { db } from '../db/connection.js';
 import { round2 } from './totals.js';
-import { checksForWorkOrder, type QcCheck } from './qc.js';
+import { checksForWorkOrder, checksForBatches, type QcCheck } from './qc.js';
 
 /**
  * A production run, and the certificate that clears it.
@@ -166,7 +166,13 @@ export function cleanCoaExtra(rows: unknown): string {
 export interface Batch {
   id: number;
   number: string;
-  work_order_id: number;
+  /**
+   * The job that made this lot, or **null** where it is a delivery of goods
+   * bought in and `po_receipt_id` names it instead (2026-12-29). Exactly one
+   * of the two is set.
+   */
+  work_order_id: number | null;
+  po_receipt_id: number | null;
   date: string;
   notes: string;
   /** Blank until a COA has been drawn for this lot. */
@@ -277,14 +283,41 @@ export interface BatchReturn {
 const num = (v: unknown) => round2(Number(v) || 0);
 
 /** Every lot on one job, oldest first, each with its own figures. */
-export function batchesFor(workOrderId: number): Batch[] {
-  const rows = db.prepare(
-    `SELECT b.*, u.name AS coa_issued_by_name, du.name AS disposition_by_name
+/**
+ * The company and the sales order a lot belongs to, **through either path**
+ * (2026-12-29): the job that made it, or the delivery it arrived on.
+ *
+ * Written once as SQL because four things ask — the group walk, the group
+ * guard, the register and the certificate header — and four copies of *how a
+ * lot reaches its company* is how a certificate would come to be gathered
+ * over one set and printed over another. The purchase side indexes
+ * `po_items` by **position**, which is what `po_receipts.po_line` is, the
+ * chain's own index rule.
+ */
+const PO_LINE_OF = (b: string) => `
+  SELECT pi.* FROM po_receipts r
+    JOIN (SELECT po_id, order_id, order_line, product_id,
+                 ROW_NUMBER() OVER (PARTITION BY po_id ORDER BY sort_order, id) - 1 AS pos
+            FROM po_items) pi ON pi.po_id = r.po_id AND pi.pos = r.po_line
+   WHERE r.id = ${b}.po_receipt_id`;
+
+export const LOT_COMPANY = (b: string) => `COALESCE(
+  (SELECT w.company_id FROM work_orders w WHERE w.id = ${b}.work_order_id),
+  (SELECT po.company_id FROM po_receipts r JOIN purchase_orders po ON po.id = r.po_id
+    WHERE r.id = ${b}.po_receipt_id))`;
+
+export const LOT_ORDER = (b: string) => `COALESCE(
+  (SELECT w.order_id FROM work_orders w WHERE w.id = ${b}.work_order_id),
+  (SELECT order_id FROM (${PO_LINE_OF(b)})))`;
+
+const BATCH_ROWS = `SELECT b.*, u.name AS coa_issued_by_name, du.name AS disposition_by_name
        FROM batches b
        LEFT JOIN users u ON u.id = b.coa_issued_by
-       LEFT JOIN users du ON du.id = b.disposition_by
-      WHERE b.work_order_id = ?
-      ORDER BY b.date, b.id`
+       LEFT JOIN users du ON du.id = b.disposition_by`;
+
+export function batchesFor(workOrderId: number): Batch[] {
+  const rows = db.prepare(
+    `${BATCH_ROWS} WHERE b.work_order_id = ? ORDER BY b.date, b.id`
   ).all(workOrderId) as Record<string, unknown>[];
   if (!rows.length) return [];
 
@@ -301,16 +334,54 @@ export function batchesFor(workOrderId: number): Batch[] {
   // Asked once for the job rather than once per lot — the N+1 this codebase
   // keeps bounding — and through `checksForWorkOrder`, so a final check is
   // judged by exactly the arithmetic the Quality tab shows.
-  const checks = checksForWorkOrder(workOrderId);
-  // Where each lot went, on the same one-query-for-the-job rule.
+  return decorateBatches(rows, output, checksForWorkOrder(workOrderId));
+}
+
+/**
+ * The lot opened against one **delivery** of bought-in goods (2026-12-29).
+ *
+ * The same shape and the same `decorateBatches`, so a traded lot reads
+ * exactly as a made one does on every screen. Two things differ, and both
+ * follow from there being no job: what it **made** is the arrival quantity
+ * rather than a sum of shift entries, and its checks are found by **lot**
+ * rather than by job, there being no job to key on.
+ *
+ * `made` is supplied by the caller rather than read here, because converting
+ * a receipt to pieces is `piecesPerUnit`'s job and `services/goodsIn.ts` owns
+ * that side of the chain — this file may not import it without closing a
+ * circle.
+ */
+export function batchesForReceipt(receiptId: number, madePcs: number | null): Batch[] {
+  const rows = db.prepare(
+    `${BATCH_ROWS} WHERE b.po_receipt_id = ? ORDER BY b.date, b.id`
+  ).all(receiptId) as Record<string, unknown>[];
+  if (!rows.length) return [];
+  const output = new Map<number, { ok: number; rej: number; n: number }>();
+  for (const r of rows) output.set(Number(r.id), { ok: madePcs ?? 0, rej: 0, n: madePcs == null ? 0 : 1 });
+  return decorateBatches(rows, output, checksForBatches(rows.map((r) => Number(r.id))));
+}
+
+/**
+ * Row → `Batch`, shared by both sides so a lot reads the same whichever it
+ * came from. `checks` arrives either keyed by job (one list for the whole
+ * job, filtered per lot below) or by lot.
+ */
+function decorateBatches(
+  rows: Record<string, unknown>[],
+  output: Map<number, { ok: number; rej: number; n: number }>,
+  checks: QcCheck[] | Map<number, QcCheck[]>,
+): Batch[] {
+  // Where each lot went, and whether it came back — one query for the set,
+  // the same one-query rule.
   const trips = tripsForBatches(rows.map((r) => Number(r.id)));
-  // And whether it came back.
   const returns = returnsForBatches(rows.map((r) => Number(r.id)));
 
   return rows.map((r) => {
     const id = Number(r.id);
     const made = output.get(id) ?? { ok: 0, rej: 0, n: 0 };
-    const mine = checks.filter((c) => Number((c as unknown as { batch_id: unknown }).batch_id) === id);
+    const mine = Array.isArray(checks)
+      ? checks.filter((c) => Number((c as unknown as { batch_id: unknown }).batch_id) === id)
+      : checks.get(id) ?? [];
     const decided = mine.filter((c) => c.passed !== null);
     const last = decided[decided.length - 1];
     const qc: BatchQc = !last ? 'none' : last.passed ? 'passed' : 'failed';
@@ -318,7 +389,8 @@ export function batchesFor(workOrderId: number): Batch[] {
     return {
       id,
       number: String(r.number ?? ''),
-      work_order_id: Number(r.work_order_id),
+      work_order_id: r.work_order_id == null ? null : Number(r.work_order_id),
+      po_receipt_id: r.po_receipt_id == null ? null : Number(r.po_receipt_id),
       date: String(r.date ?? ''),
       notes: String(r.notes ?? ''),
       coa_no: String(r.coa_no ?? ''),
@@ -352,12 +424,23 @@ export function batchesFor(workOrderId: number): Batch[] {
   });
 }
 
-/** One lot, with the same figures the job's list gives it. */
-export function batchById(id: number): Batch | undefined {
-  const row = db.prepare('SELECT work_order_id FROM batches WHERE id = ?').get(id) as
-    { work_order_id: number } | undefined;
+/**
+ * One lot, with the same figures its own list gives it — whichever list that
+ * is. A lot opened against a delivery has no job to look it up through, so it
+ * is read back through the receipt instead.
+ *
+ * The traded side takes `madePcs` from the caller for the reason
+ * `batchesForReceipt` states; `null` leaves the quantity unknown rather than
+ * reporting nought, which is the right answer for a caller that only wants
+ * the certificate fields.
+ */
+export function batchById(id: number, madePcs: number | null = null): Batch | undefined {
+  const row = db.prepare('SELECT work_order_id, po_receipt_id FROM batches WHERE id = ?').get(id) as
+    { work_order_id: number | null; po_receipt_id: number | null } | undefined;
   if (!row) return undefined;
-  return batchesFor(Number(row.work_order_id)).find((b) => b.id === id);
+  return row.work_order_id != null
+    ? batchesFor(Number(row.work_order_id)).find((b) => b.id === id)
+    : batchesForReceipt(Number(row.po_receipt_id), madePcs).find((b) => b.id === id);
 }
 
 /**
@@ -495,10 +578,10 @@ export function lotsUnderCoa(batchId: number): Batch[] {
   if (!b || !b.coa_no) return [];
   const ids = db.prepare(
     `SELECT b.id FROM batches b
-       JOIN work_orders w ON w.id = b.work_order_id
-      WHERE b.coa_no = ? AND w.company_id = (SELECT company_id FROM work_orders WHERE id = ?)
+      WHERE b.coa_no = ?
+        AND ${LOT_COMPANY('b')} = (SELECT ${LOT_COMPANY('bb')} FROM batches bb WHERE bb.id = ?)
       ORDER BY b.number, b.id`
-  ).all(b.coa_no, b.work_order_id) as { id: number }[];
+  ).all(b.coa_no, batchId) as { id: number }[];
   const group = ids.map((r) => batchById(Number(r.id))).filter((x): x is Batch => !!x);
   return group.length ? group : [b];
 }
@@ -640,10 +723,12 @@ export function coaGroupError(ids: number[]): string | null {
   if (missing) return 'Batch not found.';
 
   const orders = new Set<number>();
-  for (const { b } of lots) {
-    const row = db.prepare('SELECT order_id FROM work_orders WHERE id = ?')
-      .get(b!.work_order_id) as { order_id: number } | undefined;
-    if (row) orders.add(Number(row.order_id));
+  for (const { id } of lots) {
+    const row = db.prepare(`SELECT ${LOT_ORDER('b')} AS order_id FROM batches b WHERE b.id = ?`)
+      .get(id) as { order_id: number | null } | undefined;
+    // A delivery bought against the factory-wide shortfall names no sales
+    // order; it belongs to none rather than to a nought-th one.
+    if (row?.order_id != null) orders.add(Number(row.order_id));
   }
   if (orders.size > 1) {
     return 'A certificate covers one sales order: these batches are on more than one, '
@@ -861,6 +946,20 @@ export function dispositionError(id: number, disposition: Disposition): string |
   const b = batchById(id);
   if (!b) return 'Batch not found.';
   if (disposition === '') return null;
+  /*
+   * **Not a lot that arrived** (2026-12-29). Rework and scrap are the
+   * specification's two words about something this plant made: a run put back
+   * through the machine, or a day's output condemned. Bought-in goods that
+   * fail inspection go back to the **supplier**, which is a different decision
+   * about somebody else's record and one this app has no shape for.
+   *
+   * Refused here rather than left to the route, which only happens to answer
+   * 404 because it looks the lot up through a job it does not have — an
+   * accident, where this is the rule.
+   */
+  if (b.work_order_id == null) {
+    return `Batch ${b.number} is a delivery of goods bought in, not a production run, so it cannot be reworked or scrapped. Goods that fail inspection on arrival go back to the supplier.`;
+  }
   /*
    * ...unless it came back. A lot named on an **approved** return credit note
    * is physically here again, and scrapping it is exactly what the return was

@@ -136,6 +136,27 @@ export const ORDER_BUY_END = (o: string) => `(
  * nothing is not a piece count, and guessing one would put a figure into the
  * dispatch queue and the stock ledger that nothing on file supports.
  */
+/**
+ * `piecesPerUnit` **written a second time, in SQL** (2026-12-29).
+ *
+ * The exception `RESULT_FAILED_SQL` established and paid for the same way:
+ * the COA register's quantity is summed over the *whole filtered set* for its
+ * figure, not over the page, so a traded lot's arrival cannot be converted in
+ * TypeScript after the fetch without the figure and the rows disagreeing.
+ * `procurement.test.ts` runs both over every basis and asserts they never
+ * differ, so if one is changed and the other is not, a case says so.
+ *
+ * `l` is a `po_items` alias and `r` a `po_receipts` one.
+ */
+export const RECEIPT_PCS_SQL = (l: string, r: string) => `(
+  CASE
+    WHEN ${l}.qty > 0 AND ${l}.total_pcs > 0 THEN ${r}.qty * ${l}.total_pcs / ${l}.qty
+    WHEN ${l}.unit = 'per 1000' THEN ${r}.qty * 1000
+    WHEN ${l}.unit = 'unit' THEN ${r}.qty
+    WHEN ${l}.unit = 'box' AND ${l}.pcs_per_pack > 0 THEN ${r}.qty * ${l}.pcs_per_pack
+    ELSE NULL
+  END)`;
+
 export function piecesPerUnit(
   line: { qty: number | null; unit: string; total_pcs: number | null; pcs_per_pack: number | null },
 ): number | null {

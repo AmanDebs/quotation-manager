@@ -106,6 +106,9 @@ export default function PurchaseOrdersPage() {
     queryClient.invalidateQueries({ queryKey: ['purchase-orders'] });
     queryClient.invalidateQueries({ queryKey: ['stock'] });
     queryClient.invalidateQueries({ queryKey: ['stock-shortfall'] });
+    // A delivery of a product with a specification joins the Quality queue
+    // the moment it is received (2026-12-29).
+    queryClient.invalidateQueries({ queryKey: ['goods-in'] });
   };
 
   const setStatus = useMutation({

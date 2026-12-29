@@ -1,5 +1,6 @@
 import { db } from '../db/connection.js';
 import { fmtDate, fmtNum } from './format.js';
+import { receiptFacts } from './goodsIn.js';
 import { batchById, lotsUnderCoa } from './batch.js';
 
 /*
@@ -275,7 +276,9 @@ export interface CoaField extends CoaFieldSpec {
  */
 export type CoaHeaderSource =
   | { batchId: number }
-  | { workOrderId: number; batchNumber?: string };
+  | { workOrderId: number; batchNumber?: string }
+  /** A delivery of bought-in goods, inspected on arrival (2026-12-29). */
+  | { receiptId: number; batchNumber?: string };
 
 /**
  * One row per header cell, in the order the certificate prints them.
@@ -290,9 +293,50 @@ export function coaHeaderFields(src: CoaHeaderSource): CoaField[] {
   const b = fromBatch ? batchById(src.batchId) : null;
   if (fromBatch && !b) return [];
   const lots = b ? (b.coa_no ? lotsUnderCoa(b.id) : [b]) : [];
-  const workOrderId = b ? b.work_order_id : (src as { workOrderId: number }).workOrderId;
   const pendingNumber = fromBatch ? '' : String((src as { batchNumber?: string }).batchNumber ?? '');
   const cfg = parseCoaHeader(b?.coa_header ?? '');
+
+  /*
+   * **A lot that arrived rather than ran** (2026-12-29). The delivery answers
+   * the same questions the job does — product, colour, customer, buyer's
+   * reference — and two cells say something different about it, so they are
+   * **relabelled rather than filled with the wrong fact**: a delivery was not
+   * produced over a span, and its goods have not been dispatched. The
+   * consignment cells stay blank by construction: a traded lot is never named
+   * on a trip, `despatchBatchError` and the dispatch picker both joining
+   * `work_orders`.
+   */
+  const receiptId = 'receiptId' in src ? src.receiptId : (b && b.work_order_id == null ? b.po_receipt_id : null);
+  if (receiptId != null) {
+    const f = receiptFacts(receiptId);
+    if (!f) return [];
+    const resin = (db.prepare(
+      `SELECT m.name FROM product_materials pm JOIN materials m ON m.id = pm.material_id
+        WHERE pm.product_id = ? ORDER BY pm.sort_order, pm.id`
+    ).all(f.product_id) as { name: string }[]).map((r) => r.name).join(', ');
+    const c = f.customer_id
+      ? db.prepare('SELECT name, address FROM customers WHERE id = ?').get(f.customer_id) as
+        { name?: string; address?: string } | undefined
+      : undefined;
+    const buyerOrder = (f.order_id
+      ? String((db.prepare('SELECT number FROM proforma_invoices WHERE order_id = ? ORDER BY id LIMIT 1')
+        .get(f.order_id) as { number?: string } | undefined)?.number ?? '')
+      : '');
+    return assemble({
+      certificate: b?.coa_no ? `${b.coa_no}   ${fmtDate(b.coa_date)}` : '',
+      batch: lots[0]?.number ?? pendingNumber,
+      product: String(f.product_name || f.description || ''),
+      colour: f.color,
+      resin,
+      period: fmtDate(f.date),
+      customer: [c?.name, c?.address].filter(Boolean).join('\n'),
+      buyer_order: buyerOrder,
+      lot_no: '', invoice: '', consignee: '', boxes: '',
+      dispatched: f.qty_pcs == null ? '' : `${fmtNum(f.qty_pcs, 0)} pcs`,
+    }, cfg, b, false, { period: 'Received On', dispatched: 'Quantity Received' });
+  }
+
+  const workOrderId = b ? b.work_order_id : (src as { workOrderId: number }).workOrderId;
 
   const wo = db.prepare(
     `SELECT w.*, o.customer_id, o.po_number,
@@ -438,13 +482,28 @@ export function coaHeaderFields(src: CoaHeaderSource): CoaField[] {
     dispatched: shipped.pcs ? `${fmtNum(shipped.pcs, 0)} pcs` : '',
   };
 
+  return assemble(derived, cfg, b, many);
+}
+
+/**
+ * The derived facts turned into cells — shared by both sources, so a
+ * certificate reads the same whichever side its lot came from and the ticks
+ * mean one thing.
+ */
+function assemble(
+  derived: Record<CoaFieldKey, string>,
+  cfg: CoaHeaderConfig,
+  b: { coa_buyer_order?: string } | null | undefined,
+  many: boolean,
+  relabel: Partial<Record<CoaFieldKey, string>> = {},
+): CoaField[] {
   return COA_FIELDS.map((spec) => {
     /*
      * A run of lots is headed as a range, the way their own paper writes it
      * (*Batch No: 05032026A+B TO 09032026A+B*); one lot still reads as
      * itself, so nothing already issued changes.
      */
-    const label = spec.key === 'batch' && many ? 'Batch Nos.' : spec.label;
+    const label = spec.key === 'batch' && many ? 'Batch Nos.' : (relabel[spec.key] ?? spec.label);
     const typed = spec.key === 'buyer_order' ? String(b?.coa_buyer_order ?? '') : (cfg.values[spec.key] ?? '');
     return {
       ...spec,

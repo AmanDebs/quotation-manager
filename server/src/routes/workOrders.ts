@@ -2,11 +2,14 @@ import { Router, type Response } from 'express';
 import { db, transaction } from '../db/connection.js';
 import { nextNumber } from '../services/numbering.js';
 import {
-  batchesFor, batchById, coaBlockError, coaGroupError, coaEditError, coaReissueError, checkEditError,
+  batchesFor, batchesForReceipt, batchById, coaBlockError, coaGroupError, coaEditError, coaReissueError, checkEditError,
   lotsUnderCoa, renameError, dispositionError, isDisposition, DISPOSITIONS,
   coaExtraError, cleanCoaExtra, parseCoaExtra,
 } from '../services/batch.js';
 import { coaWhere } from '../services/coaRegister.js';
+import {
+  receiptFacts, goodsInQueue, goodsInError, asJob, certifyReceipt,
+} from '../services/goodsIn.js';
 import {
   coaHeaderFields, coaHeaderError, cleanCoaHeader, buyerOrderFrom,
 } from '../services/coaHeader.js';
@@ -18,7 +21,7 @@ import { shutdownDates, normaliseShift } from '../services/shifts.js';
 import { despatchedByOrder, lastTripForLine } from '../services/despatch.js';
 import { materialCostByWorkOrder } from '../services/costing.js';
 import {
-  paramsFor, checksForWorkOrder, summaryForWorkOrder, specOwner, qcSectionOf, withResolvedParams,
+  paramsFor, checksForWorkOrder, checksForBatches, summaryForWorkOrder, specOwner, qcSectionOf, withResolvedParams,
   RESULT_FAILED_SQL, RESULT_DECIDED_SQL,
 } from '../services/qc.js';
 import { requirementForJob, snapshotRecipe, recipeDiffers } from '../services/recipe.js';
@@ -29,6 +32,12 @@ import { requirePermission, type AuthedRequest } from '../middleware/auth.js';
 import { readyLines, qcQueue } from '../services/dispatchReady.js';
 import { notifyAwaitingRelease } from '../services/handoffMail.js';
 import { scopeClause, canAccessCustomer } from '../middleware/scope.js';
+// What an inspection is, and the act of numbering a certificate — lifted out
+// of this file on 2026-12-29 when the arrival inspection of bought-in goods
+// became their second caller. See the note at the head of that file.
+import {
+  specFor, checkError, paramOf, answerMode, writeResults, insertCheck, writeCoa, type CoaHead,
+} from '../services/qcCheck.js';
 import { resolveCompanyId } from '../services/companies.js';
 import { listBody } from '../services/pagination.js';
 import {
@@ -470,6 +479,120 @@ workOrdersRouter.get('/coa/export', requirePermission('qc'), (req: AuthedRequest
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="${attachmentName('Certificates')}"`);
   res.send(buildXlsx('Certificates', coaColumns, rows));
+});
+
+/*
+ * Certifying goods we bought in, inspected on arrival (2026-12-29).
+ *
+ * **Here rather than on the purchase orders router**, which is mounted
+ * `purchasing: full` — the super admin alone — so Quality, who hold `qc: full`
+ * and `purchasing: none`, could never have used it. These are the same act the
+ * `/batches/...` family below performs, on a lot that arrived rather than ran,
+ * so they belong beside them and carry `qc` like the rest.
+ *
+ * Declared **above `/:id`**, or Express reads "goods-in" as a work order id.
+ */
+workOrdersRouter.get('/goods-in', requirePermission('qc'), (req: AuthedRequest, res) => {
+  res.json(goodsInQueue(req));
+});
+
+/**
+ * The header a certificate for this delivery would print — the preview the
+ * certify page ticks, asked of `coaHeaderFields` so the page and the paper
+ * cannot describe different documents.
+ */
+workOrdersRouter.get('/goods-in/:receiptId', requirePermission('qc'), (req: AuthedRequest, res) => {
+  const id = Number(req.params.receiptId);
+  const f = receiptFacts(id);
+  if (!f) return res.status(404).json({ error: 'That delivery is not on file.' });
+  if (f.order_id != null && !canAccessCustomer(req, Number(f.customer_id))) {
+    return res.status(404).json({ error: 'That delivery is not on file.' });
+  }
+  /*
+   * **Shaped like a work order**, because the readings page is the same page.
+   * It reads `qc.params`, `qc.checks`, `qc.summary`, `batches` and the
+   * customer off whatever it was handed, so answering in that shape is what
+   * lets one screen inspect a job and a delivery without a second copy of the
+   * readings table, the certificate panel or the unsaved-changes contract.
+   */
+  const lots = batchesForReceipt(id, f.qty_pcs);
+  const checks = lots.flatMap((l) => l.final_checks);
+  const decided = checks.filter((c) => c.passed !== null);
+  res.json({
+    ...f,
+    id,
+    // What the page prints in its header. A delivery has no job number, so it
+    // is named by the purchase it arrived on.
+    number: f.po_number,
+    description: f.product_name || f.description,
+    goods_in: true,
+    batches: lots,
+    qc: {
+      params: paramsFor(f.product_id, f.customer_id),
+      spec_owner: specOwner(f.product_id, f.customer_id),
+      checks,
+      summary: {
+        has_spec: paramsFor(f.product_id, f.customer_id).length > 0,
+        checks: checks.length,
+        passed: decided.filter((c) => c.passed).length,
+        failed: decided.filter((c) => !c.passed).length,
+        last_result: decided.length ? decided[decided.length - 1].passed : null,
+        last_date: decided.length ? String(decided[decided.length - 1].date ?? '') : '',
+      },
+    },
+    blocked: goodsInError(f, id),
+    header: coaHeaderFields({ receiptId: id, batchNumber: String(req.query.batch_number ?? '') }),
+  });
+});
+
+/**
+ * The one press: open the lot, record the inspection, issue the certificate.
+ *
+ * `checkError` is the **same guard the job's own inspection answers to** — two
+ * definitions of what counts as an inspection on a document that clears goods
+ * is the worst way for two things to disagree, which is why it was split out
+ * of its own route in the first place.
+ *
+ * **A failing inspection keeps the lot and the check and issues nothing**,
+ * `/:id/certify`'s own rule: rolling back would destroy the record of an
+ * inspection that really happened.
+ */
+workOrdersRouter.post('/goods-in/:receiptId/certify', requirePermission('qc', 'full'), (req: AuthedRequest, res) => {
+  const id = Number(req.params.receiptId);
+  const f = receiptFacts(id);
+  if (!f) return res.status(404).json({ error: 'That delivery is not on file.' });
+  if (f.order_id != null && !canAccessCustomer(req, Number(f.customer_id))) {
+    return res.status(404).json({ error: 'That delivery is not on file.' });
+  }
+  const refused = goodsInError(f, id);
+  // 409: the record does not support the claim. A malformed inspection is the
+  // 400 below, in `checkError`'s own words.
+  if (refused) return res.status(409).json({ error: refused });
+
+  const body = req.body ?? {};
+  const bad = checkError(asJob(f), body);
+  if (bad) return res.status(400).json({ error: bad });
+
+  const head = coaHeaderJson(body, res);
+  if (!head) return;                     // already answered
+  // `coaExtraJson` rather than `coaExtraError` directly: a body that says
+  // nothing about the extra details is not a body that sent a bad list.
+  const extra = coaExtraJson(body, res);
+  if (!extra) return;                    // already answered
+
+  const out = certifyReceipt(f, req.user!.id, body, {
+    approvedBy: String(body.approved_by ?? '').trim(),
+    buyerOrder: head.buyerOrder ?? String(body.buyer_order ?? '').trim(),
+    extra: extra.json ?? '',
+    header: head.json ?? '',
+  }, (checkId, batchId) => {
+    // The verdict `decorate` reports, not a second reading of the same rows.
+    const check = checksForBatches([batchId]).get(batchId)
+      ?.find((c: { id: number }) => Number(c.id) === checkId);
+    return check?.passed === true;
+  });
+
+  res.json({ ...out, batch: batchById(out.batch_id, f.qty_pcs) });
 });
 
 workOrdersRouter.get('/:id', requirePermission('work_order'), (req: AuthedRequest, res) => {
@@ -1521,24 +1644,7 @@ workOrdersRouter.delete('/batches/:batchId/coa', requirePermission('qc', 'full')
  * caller when the extra details were added rather than leaving a fourth to be
  * found later.
  */
-type CoaHead = { approvedBy: string; buyerOrder: string; extra: string; header: string };
 
-function writeCoa(
-  ids: number[], date: string, userId: number, companyId: number, head: CoaHead
-): string {
-  let number = '';
-  transaction(() => {
-    number = nextNumber('coa', { companyId, date });
-    const set = db.prepare(
-      `UPDATE batches SET coa_no = ?, coa_date = ?, coa_issued_by = ?, coa_approved_by = ?,
-                          coa_buyer_order = ?, coa_extra = ?, coa_header = ? WHERE id = ?`
-    );
-    for (const id of ids) {
-      set.run(number, date, userId, head.approvedBy, head.buyerOrder, head.extra, head.header, id);
-    }
-  });
-  return number;
-}
 
 /**
  * What to do with a lot that failed — the specification's *"initiating rework
@@ -1620,185 +1726,6 @@ workOrdersRouter.post('/:id/recipe-snapshot', requirePermission('work_order', 'f
   res.json(getFull(req, id));
 });
 
-/** The tolerances in force for this job's customer, by parameter id. */
-function specFor(wo: Record<string, unknown>) {
-  const specCustomer = (db.prepare('SELECT customer_id FROM orders WHERE id = ?')
-    .get(Number(wo.order_id)) as { customer_id: number } | undefined)?.customer_id ?? null;
-  return new Map(paramsFor(wo.product_id as number | null, specCustomer).map((p) => [p.id, p]));
-}
-
-/**
- * What a check has to be before it is one, in words — the guard shape this
- * codebase uses for every rule somebody has to be told about.
- *
- * **Extracted when `certify` became its second caller** (2026-10-21). Two
- * copies of *what counts as an inspection* is how the shortcut would come to
- * accept a check the ordinary route refuses, which on a document that clears
- * goods is the worst way for two things to disagree.
- */
-function checkError(wo: Record<string, unknown>, body: Record<string, unknown>): string | null {
-  if (!String(body.date ?? '').trim()) return 'Date is required';
-  const spec = specFor(wo);
-  const rows = Array.isArray(body.results) ? (body.results as Record<string, unknown>[]) : [];
-  const given = (v: unknown) => v !== '' && v !== null && v !== undefined;
-  const recorded = rows.filter((r) => given(r.value) || r.na || r.complied);
-  // A row that reached a verdict: a figure, or *it conforms*. An N/A is an
-  // answer and still not an inspection — `resultOk`'s own rule, read here.
-  const decided = recorded.filter((r) => !r.na && (given(r.value) || r.complied));
-  if (!decided.length) return 'Record at least one measurement';
-  for (const r of recorded) {
-    const pid = Number(r.param_id);
-    if (Number.isFinite(pid) && pid > 0) {
-      if (!spec.has(pid)) return 'That check is not on the specification for this product';
-      continue;
-    }
-    // A row that names no parameter is a custom check, and a custom check
-    // with no name is a blank line in the editor rather than an inspection.
-    if (!String(r.name ?? '').trim()) return 'A custom check needs a name';
-  }
-  for (const r of decided) {
-    const param = paramOf(r, spec)!;
-    // Nothing to check: no figure was claimed.
-    if (r.complied || param.kind === 'boolean') continue;
-    /*
-     * **The range is asked for only where a range was promised**, and the
-     * promise is explicit (2026-10-21, the client: *"in some cases instead of
-     * giving max min values we give avg value"*). Before this a ranged
-     * characteristic was refused outright with one figure, so the only way to
-     * record an average was to untick `ranged` on the specification — which
-     * then applies to every batch and loses the range on the ones that do
-     * carry one.
-     *
-     * `mode` says which answer was given rather than it being inferred from a
-     * blank box, because a blank cannot tell a deliberate average from a
-     * forgotten *highest* — and that is exactly what this guard is worth
-     * keeping for. A caller that sends no mode falls back to the
-     * specification, so nothing that worked before changes.
-     */
-    if (answerMode(r, param) !== 'range') continue;
-    if (!given(r.value_max)) {
-      return `${param.name} is observed as a range — record the highest as well as the lowest, `
-        + 'or record it as a single figure instead';
-    }
-    if (Number(r.value_max) < Number(r.value)) {
-      return `${param.name}: the highest observed is below the lowest`;
-    }
-  }
-  return null;
-}
-
-/**
- * What this row is a check **of** — a parameter on the specification, or one
- * the inspector wrote on the spot.
- *
- * **A custom check needs no table of its own**, which is the whole reason it
- * is cheap: `qc_results.param_id` has been nullable since it was written (the
- * spec is rewritten whole on every edit and a result has to survive that), and
- * the row already copies the name, the kind, the section, the unit and the
- * tolerance — everything needed to read it back. So a check nobody specified
- * is simply a result that points at no parameter, and every reader of one —
- * `resultOk`, `decorate`, the register, the report and the certificate —
- * already handles it without being told.
- *
- * 2026-10-22, the client: *"give option to add a custom check in that
- * section"*. It carries a **section**, so it lands in the right block of the
- * certificate by the same rule a specified one does.
- *
- * Asked by both `checkError` and `insertCheck`, or the two would come to
- * disagree about which rows are checks at all — on a document that clears
- * goods, the worst way for two things to differ.
- */
-function paramOf(r: Record<string, unknown>, spec: Map<number | undefined, QcParamish>): QcParamish | null {
-  const pid = Number(r.param_id);
-  if (Number.isFinite(pid) && pid > 0) return spec.get(pid) ?? null;
-  const name = String(r.name ?? '').trim();
-  if (!name) return null;
-  return {
-    id: null,
-    name,
-    kind: String(r.kind) === 'numeric' ? 'numeric' : 'boolean',
-    // An unknown section reads as none rather than being trusted, the rule a
-    // stored vocabulary follows everywhere here.
-    section: qcSectionOf(r.section),
-    unit: String(r.unit ?? '').trim(),
-    // A custom check is answered as one figure or as pass/fail; a range is a
-    // property of a parameter somebody specified.
-    ranged: 0,
-    min_value: numOrNull(r.min_value),
-    max_value: numOrNull(r.max_value),
-  };
-}
-
-/** A parameter, or the shape of one a custom check declares for itself. */
-type QcParamish = {
-  id: number | null; name: string; kind: string; section: string; unit: string;
-  ranged: number | boolean; min_value: number | null; max_value: number | null;
-};
-
-/** How one row was answered: a range across the batch, or a single figure. */
-function answerMode(r: Record<string, unknown>, param: { ranged?: unknown; kind?: unknown }): 'range' | 'value' {
-  if (String(param.kind) === 'boolean') return 'value';
-  if (r.mode === 'range') return 'range';
-  if (r.mode === 'value') return 'value';
-  return param.ranged ? 'range' : 'value';
-}
-
-/**
- * The readings themselves, written against the specification in force.
- *
- * **Split out when correcting a check became its second caller** (2026-10-24):
- * an edit is this list written again, so one function owns what a row means —
- * that N/A wins over everything, that a range is stored only where one was
- * actually given, and that the tolerance is copied onto the row. Two
- * definitions of that, on readings that clear goods, is the worst way for two
- * things to disagree.
- *
- * Assumes `checkError` has already passed; wrap in a transaction.
- */
-function writeResults(checkId: number, wo: Record<string, unknown>, body: Record<string, unknown>): void {
-  const spec = specFor(wo);
-  const rows = Array.isArray(body.results) ? (body.results as Record<string, unknown>[]) : [];
-  const given = (v: unknown) => v !== '' && v !== null && v !== undefined;
-  const recorded = rows.filter((r) => given(r.value) || r.na || r.complied);
-  const ins = db.prepare(
-    `INSERT INTO qc_results (check_id, param_id, name, kind, section, unit, value, value_max, ranged, na,
-                             complied, observation, min_value, max_value, notes, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-  recorded.forEach((r, i) => {
-    const param = paramOf(r, spec)!;
-    const na = r.na ? 1 : 0;
-    // Not applicable wins: it says the characteristic does not apply at all,
-    // which no claim about conformity can be made on top of.
-    const complied = !na && r.complied ? 1 : 0;
-    // Stored as a range only where one was actually given, so the certificate
-    // can tell an observed span from a single figure without re-deriving it.
-    const ranged = !na && !complied && param.kind !== 'boolean'
-      && answerMode(r, param) === 'range' ? 1 : 0;
-    ins.run(
-      // Null for a custom check — nothing on the specification to point at.
-      checkId, param.id ?? null, param.name, param.kind, param.section ?? '', param.unit,
-      na || complied ? null : param.kind === 'boolean' ? (r.value ? 1 : 0) : Number(r.value),
-      ranged ? Number(r.value_max) : null,
-      ranged, na,
-      complied, String(r.observation ?? '').trim(),
-      param.min_value, param.max_value, String(r.notes ?? ''), i
-    );
-  });
-}
-
-/** Write it. Assumes `checkError` has already passed; wrap in a transaction. */
-function insertCheck(req: AuthedRequest, jobId: number, wo: Record<string, unknown>, body: Record<string, unknown>, batchId: number | null): number {
-  const info = db.prepare(
-    `INSERT INTO qc_checks (work_order_id, batch_id, date, shift, sample_size, inspector, notes, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(jobId, batchId, String(body.date), String(body.shift ?? ''), numOrNull(body.sample_size),
-    String(body.inspector ?? ''), String(body.notes ?? ''), req.user!.id);
-  const checkId = Number(info.lastInsertRowid);
-  writeResults(checkId, wo, body);
-  return checkId;
-}
-
 workOrdersRouter.post('/:id/qc-checks', requirePermission('qc', 'full'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const wo = accessible(req, id);
@@ -1820,7 +1747,7 @@ workOrdersRouter.post('/:id/qc-checks', requirePermission('qc', 'full'), (req: A
     if (!owned) return res.status(400).json({ error: 'That batch is not on this work order' });
   }
 
-  transaction(() => { insertCheck(req, id, wo, body, batchId); });
+  transaction(() => { insertCheck(req.user!.id, id, wo, body, batchId); });
   res.status(201).json(getFull(req, id));
 });
 
@@ -1902,7 +1829,7 @@ workOrdersRouter.post('/:id/certify', requirePermission('qc', 'full'), (req: Aut
     db.prepare(
       'UPDATE production_entries SET batch_id = ? WHERE work_order_id = ? AND batch_id IS NULL'
     ).run(batchId, id);
-    insertCheck(req, id, wo, body, batchId);
+    insertCheck(req.user!.id, id, wo, body, batchId);
   });
 
   // Asked rather than assumed, so the one definition of what may be certified

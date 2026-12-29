@@ -2,7 +2,7 @@ import './helpers/scratch.js';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { db } from '../src/db/connection.js';
-import { boughtForLines, poLinkError, piecesPerUnit } from '../src/services/procurement.js';
+import { boughtForLines, poLinkError, piecesPerUnit, RECEIPT_PCS_SQL } from '../src/services/procurement.js';
 import { finishedGoods } from '../src/services/finishedGoods.js';
 import { ORDER_DUE, ORDER_DUE_SOURCE } from '../src/services/production.js';
 import { makeCustomer } from './helpers/factory.js';
@@ -397,5 +397,39 @@ describe('when the plant expects a traded order to be ready', () => {
     const o = makeOrder([{ productId: p, pcs: 20000 }]);
     buy(o, 0, p, { expected: '2026-11-15', status: 'cancelled' });
     assert.deepEqual(dueOf(o), { due: null, src: 'none' });
+  });
+});
+
+describe('RECEIPT_PCS_SQL agrees with piecesPerUnit', () => {
+  /*
+   * The two spellings of one rule, held together by a case — the exception
+   * `RESULT_FAILED_SQL` established and paid for the same way. The COA
+   * register sums a traded lot's arrival over the *whole filtered set* for
+   * its figure, not over the page, so the conversion cannot be done in
+   * TypeScript after the fetch without the figure and the rows disagreeing.
+   */
+  test('over every basis, exact and derived', () => {
+    const lines = [
+      { qty: 200, unit: 'per 1000', total_pcs: 200_000, pcs_per_pack: 1000 },   // exact
+      { qty: 137.5, unit: 'per 1000', total_pcs: null, pcs_per_pack: null },    // the unit's basis
+      { qty: 85, unit: 'box', total_pcs: null, pcs_per_pack: 4200 },            // the pack size
+      { qty: 85, unit: 'box', total_pcs: null, pcs_per_pack: null },            // no pack size: none
+      { qty: 12, unit: 'unit', total_pcs: null, pcs_per_pack: null },
+      { qty: 500, unit: 'kg', total_pcs: null, pcs_per_pack: null },            // weight: none
+      { qty: 0, unit: 'per 1000', total_pcs: 0, pcs_per_pack: null },           // nothing stated
+    ];
+    for (const l of lines) {
+      for (const got of [0, 1, 7.5, 120]) {
+        const ts = piecesPerUnit(l);
+        const expected = ts == null ? null : Math.round(got * ts * 1e6) / 1e6;
+        const sql = db.prepare(
+          `SELECT ${RECEIPT_PCS_SQL('l', 'r')} AS pcs
+             FROM (SELECT ? AS qty, ? AS unit, ? AS total_pcs, ? AS pcs_per_pack) l,
+                  (SELECT ? AS qty) r`
+        ).get(l.qty, l.unit, l.total_pcs, l.pcs_per_pack, got) as { pcs: number | null };
+        const actual = sql.pcs == null ? null : Math.round(sql.pcs * 1e6) / 1e6;
+        assert.equal(actual, expected, `${JSON.stringify(l)} x ${got}`);
+      }
+    }
   });
 });

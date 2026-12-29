@@ -836,6 +836,48 @@ export interface UnspecifiedProduct {
   customer_name: string;
 }
 
+/**
+ * A delivery of bought-in goods waiting to be inspected on arrival
+ * (2026-12-29). The purchase receipt is the lot: it already names the
+ * product, the company, the supplier, the quantity and the date, and — where
+ * the goods were bought back-to-back — the sales order line they are for.
+ */
+export interface GoodsInRow {
+  receipt_id: number;
+  date: string;
+  qty: number;
+  /** The arrival in pieces, or null where the line's basis carries no count. */
+  qty_pcs: number | null;
+  po_id: number;
+  po_number: string;
+  po_line: number;
+  company_id: number;
+  supplier_id: number | null;
+  supplier_name: string;
+  product_id: number | null;
+  product_name: string;
+  color: string;
+  description: string;
+  /** Blank where the purchase names no sales order — bought against the shortfall. */
+  order_id: number | null;
+  order_line: number | null;
+  order_number: string;
+  customer_id: number | null;
+  customer_name: string;
+  batch_id: number | null;
+  coa_no: string;
+  /** Whose tolerances apply — this buyer's own, or the product default. */
+  spec_owner: 'customer' | 'default';
+}
+
+/** What the certify page needs about one delivery. */
+export interface GoodsInDetail extends GoodsInRow {
+  spec: QcParam[];
+  /** Why it cannot be certified, or null. */
+  blocked: string | null;
+  header: CoaField[];
+}
+
 export interface ReadyLine {
   order_id: number;
   order_number: string;

@@ -76,7 +76,7 @@ type Answer = {
   said?: string;
 };
 
-export default function QcCheckFormPage({ certify }: {
+export default function QcCheckFormPage({ certify, goodsIn }: {
   /**
    * Open a lot, inspect it and certify it in one press (2026-10-21, the
    * client: *"Since our company is small only final COA is required and is
@@ -90,6 +90,19 @@ export default function QcCheckFormPage({ certify }: {
    * being performed.
    */
   certify?: boolean;
+  /**
+   * **A delivery of goods bought in, inspected on arrival** (2026-12-29).
+   * `/goods-in/:id/certify`, and the third act this page performs.
+   *
+   * The same flag-rather-than-a-screen reasoning as `certify` above, and for
+   * a sharper reason: the readings table, the certificate panel, the extra
+   * details and the unsaved-changes contract are all the same, so a second
+   * page would be a copy of the one screen that knows what an inspection is.
+   * The **server answers in a work order's shape** — see
+   * `GET /work-orders/goods-in/:receiptId` — so everything below reads what
+   * it always read.
+   */
+  goodsIn?: boolean;
 }) {
   const { id, checkId, batchId: coaBatchParam } = useParams();
   /*
@@ -167,9 +180,11 @@ export default function QcCheckFormPage({ certify }: {
     row(p.id!).mode ?? (p.ranged ? 'range' : 'value');
   const queryClient = useQueryClient();
 
+  // One query, two sources, one shape — see `goodsIn` above.
+  const source = goodsIn ? `/api/work-orders/goods-in/${id}` : `/api/work-orders/${id}`;
   const { data: full, isLoading } = useQuery({
-    queryKey: ['work-order', String(id)],
-    queryFn: () => api.get<WorkOrder>(`/api/work-orders/${id}`),
+    queryKey: goodsIn ? ['goods-in', String(id)] : ['work-order', String(id)],
+    queryFn: () => api.get<WorkOrder>(source),
   });
   const job = full;
   /*
@@ -238,7 +253,16 @@ export default function QcCheckFormPage({ certify }: {
    * Merged here rather than asked of the server per keystroke, and only while
    * raising one: a certificate being corrected has both facts already.
    */
-  const headerFields = !certify ? headerData?.fields : headerData?.fields?.map((f) => {
+  /*
+   * A **delivery's** header rides the answer this page already has — the
+   * goods-in endpoint returns it beside the facts — so there is no second
+   * request and no second reading of one certificate's header to disagree
+   * with the first.
+   */
+  const rawHeader = goodsIn
+    ? (full as unknown as { header?: CoaField[] } | undefined)?.header
+    : headerData?.fields;
+  const headerFields = !(certify || goodsIn) ? rawHeader : rawHeader?.map((f) => {
     if (f.key === 'batch') {
       // The number typed above, or what the press will do with a blank — an
       // em-dash here would read as a certificate with no batch on it, which
@@ -267,15 +291,17 @@ export default function QcCheckFormPage({ certify }: {
    * It is plain state rather than a URL filter: which part of a form is open
    * is a preference about this visit, not something to bookmark or send.
    */
-  const [coaOpen, setCoaOpen] = useState(!!certify);
+  const [coaOpen, setCoaOpen] = useState(!!certify || !!goodsIn);
 
   const after = () => {
-    queryClient.invalidateQueries({ queryKey: ['work-order', String(id)] });
+    queryClient.invalidateQueries({ queryKey: goodsIn ? ['goods-in'] : ['work-order', String(id)] });
+    // The arrival leaves the Quality queue and joins the register.
+    if (goodsIn) queryClient.invalidateQueries({ queryKey: ['coa-register'] });
   };
   const payload = () => ({
     ...head,
-    ...(certify ? coa : {}),
-    ...(certify && header ? { header } : {}),
+    ...(certify || goodsIn ? coa : {}),
+    ...((certify || goodsIn) && header ? { header } : {}),
     batch_id: batch?.id ?? null,
     sample_size: head.sample_size === '' ? null : Number(head.sample_size),
     results: [
@@ -341,6 +367,7 @@ export default function QcCheckFormPage({ certify }: {
       // issued certificate's figures cannot move until it is a draft again.
       if (!locked) {
         if (editing) await api.put(`/api/work-orders/qc-checks/${editing.id}`, payload());
+        else if (goodsIn) await api.post(`/api/work-orders/goods-in/${id}/certify`, payload());
         else await api.post(`/api/work-orders/${id}/${certify ? 'certify' : 'qc-checks'}`, payload());
       }
       /*
@@ -374,8 +401,10 @@ export default function QcCheckFormPage({ certify }: {
        * per certificate. Everything else goes to the job: its Batches tab
        * where a lot is in play, its Quality tab otherwise.
        */
-      navigate(coaBatchId || params.get('from') === 'quality'
-        ? '/quality'
+      // A delivery has no job to go back to, so it goes back to the queue it
+      // was pressed on — which is also where the row has just left from.
+      navigate(goodsIn || coaBatchId || params.get('from') === 'quality'
+        ? '/quality?view=pending'
         : `/work-orders/${id}?tab=${certify || batch ? 'batches' : 'quality'}`);
     },
   });
@@ -628,7 +657,11 @@ export default function QcCheckFormPage({ certify }: {
   if (isLoading) return <p className="text-sm text-slate-500">Loading…</p>;
   if (!job) return <p className="text-sm text-slate-500">Work order not found.</p>;
 
-  const title = certify
+  const title = goodsIn
+    // Named for the delivery, which has no job number of its own: the
+    // purchase it arrived on is what identifies it.
+    ? `Certify on arrival — ${job.number}`
+    : certify
     ? `Certify — ${job.number}`
     // Named for the document where there is one: this page is the
     // certificate's, and the readings on it are one of the things it carries.
@@ -668,10 +701,15 @@ export default function QcCheckFormPage({ certify }: {
           </>
         }
         actions={
-          <Button variant="secondary" onClick={() => navigate(`/work-orders/${id}`)}>Back to job</Button>
+          <Button
+            variant="secondary"
+            onClick={() => navigate(goodsIn ? '/quality?view=pending' : `/work-orders/${id}`)}
+          >
+            {goodsIn ? 'Back to the queue' : 'Back to job'}
+          </Button>
         }
       />
-      <Card title={certify
+      <Card title={certify || goodsIn
         ? 'Inspection and certificate'
         // Named for what is in it: on a certificate's page the card holds the
         // document as well as the readings, and *Correct the readings* under a
@@ -778,7 +816,7 @@ export default function QcCheckFormPage({ certify }: {
               typing into the table under it; open it is exactly what it was.
               Certifying opens it, there being nothing on it yet to state.
             */}
-            {(certify || cert) && (
+            {(certify || goodsIn || cert) && (
               <div className="mb-3 rounded-lg bg-slate-50 p-3 ring-1 ring-slate-200">
                 {cert && (
                   <button
@@ -819,8 +857,15 @@ export default function QcCheckFormPage({ certify }: {
                     by the last shift in it.
                   </p>
                 )}
+                {goodsIn && (
+                  <p className="mb-2 max-w-3xl text-xs text-slate-500">
+                    This opens a lot covering the whole delivery, records the inspection against it,
+                    and issues the certificate. The lot is dated by the day the goods arrived — type
+                    the supplier&rsquo;s own batch number if their paper carries one.
+                  </p>
+                )}
                 <div className={`${FIELD_GRID}${cert ? ' mt-3' : ''}`}>
-                  {certify && (
+                  {(certify || goodsIn) && (
                     <Field label="Batch number">
                       <Input
                         value={coa.batch_number}
@@ -851,7 +896,7 @@ export default function QcCheckFormPage({ certify }: {
                   <CoaHeaderFields
                     fields={headerFields}
                     config={header}
-                    loading={headerLoading}
+                    loading={goodsIn ? isLoading : headerLoading}
                     onChange={setHeader}
                   />
                 </div>

@@ -27,6 +27,83 @@ function addColumnIfMissing(table: string, column: string, definition: string): 
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   return true;
 }
+/**
+ * Make one `NOT NULL` column nullable — the one thing `ALTER TABLE` cannot do
+ * and the only non-additive migration in this file besides the `sequences`
+ * rebuild below, whose safety pattern this follows.
+ *
+ * **It works from the live `CREATE TABLE` text, not from `schema.sql`.** The
+ * table on an existing database is `schema.sql`'s definition *plus* whatever
+ * `addColumnIfMissing` has added to it since, so a rebuild written out by hand
+ * here would silently drop those columns — and would drop any column a later
+ * release adds, on exactly the deployments that have not caught up. Taking the
+ * DDL out of `sqlite_master` and striking one `NOT NULL` from it changes
+ * precisely the thing named and nothing else, comments included.
+ *
+ * **Indexes are replayed the same way**, from their own stored DDL: dropping a
+ * table drops its indexes, and a hard-coded list here would miss one added
+ * later.
+ *
+ * The procedure is SQLite's own for a table other tables reference.
+ * `foreign_keys` is toggled **outside** the transaction (`resetBook.ts`
+ * records that it cannot be changed inside one) and `legacy_alter_table` is
+ * what stops the rename rewriting every *other* table's foreign key to point
+ * at the temporary name. Two guards before the commit: every row arrived, and
+ * `foreign_key_check` is empty.
+ */
+function relaxNotNull(table: string, column: string): boolean {
+  const info = db.prepare(`PRAGMA table_info(${table})`).all() as
+    { name: string; notnull: number }[];
+  const col = info.find((c) => c.name === column);
+  if (!col || !col.notnull) return false;   // fresh install, or already done
+
+  const row = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
+  ).get(table) as { sql: string } | undefined;
+  if (!row?.sql) throw new Error(`${table}: no stored DDL to rebuild from`);
+
+  // Strike `NOT NULL` from this column's definition alone. Anchored on the
+  // name at a word boundary and stopping at the next column's comma, so a
+  // comment elsewhere in the table cannot be caught by it.
+  const re = new RegExp(`(\\b${column}\\b[^,]*?)\\s+NOT NULL`, 'i');
+  if (!re.test(row.sql)) throw new Error(`${table}.${column}: NOT NULL not found in the stored DDL`);
+  const tmp = `${table}__relax`;
+  const create = row.sql
+    .replace(re, '$1')
+    .replace(/^CREATE TABLE (IF NOT EXISTS )?["'`[]?\w+["'`\]]?/i, `CREATE TABLE ${tmp}`);
+
+  const indexes = (db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL"
+  ).all(table) as { sql: string }[]).map((r) => r.sql);
+  const cols = info.map((c) => `"${c.name}"`).join(', ');
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    transaction(() => {
+      const before = (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+      db.exec(create);
+      db.exec(`INSERT INTO ${tmp} (${cols}) SELECT ${cols} FROM ${table}`);
+      const after = (db.prepare(`SELECT COUNT(*) AS c FROM ${tmp}`).get() as { c: number }).c;
+      if (after !== before) {
+        throw new Error(`${table} rebuild copied ${after} of ${before} rows — refusing to drop the original`);
+      }
+      db.exec(`DROP TABLE ${table}`);
+      db.exec('PRAGMA legacy_alter_table = ON');
+      db.exec(`ALTER TABLE ${tmp} RENAME TO ${table}`);
+      db.exec('PRAGMA legacy_alter_table = OFF');
+      for (const sql of indexes) db.exec(sql);
+      const broken = db.prepare('PRAGMA foreign_key_check').all() as unknown[];
+      if (broken.length) {
+        throw new Error(`${table} rebuild left ${broken.length} broken foreign key(s) — rolling back`);
+      }
+      console.warn(`${table}.${column}: rebuilt as nullable; ${after} row(s) carried over.`);
+    });
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+  return true;
+}
+
 addColumnIfMissing('proforma_invoices', 'po_number', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('proforma_invoices', 'po_date', "TEXT NOT NULL DEFAULT ''");
 
@@ -150,6 +227,30 @@ addColumnIfMissing('batches', 'disposition_note', "TEXT NOT NULL DEFAULT ''");
  * was condemned, across five queries.
  */
 db.exec('CREATE INDEX IF NOT EXISTS idx_batches_disposition ON batches(disposition)');
+
+/*
+ * A lot may be a delivery rather than a run (2026-12-29, the client, asked how
+ * to produce a COA for a traded item: *"Let's do inspect on arrival with our
+ * own COA"*).
+ *
+ * `made_here = 0` raises no work order, and both of these columns were NOT
+ * NULL -- so a traded line could not be certified at all, there being nothing
+ * for a batch or a check to hang off. Relaxing them is what lets the delivery
+ * stand where the job does, and it is why this needs a rebuild rather than an
+ * `addColumnIfMissing`; `relaxNotNull` above says how that is guarded.
+ *
+ * `batches` first, because `po_receipt_id` is added to the table the rebuild
+ * produces rather than to the one it replaces.
+ */
+relaxNotNull('batches', 'work_order_id');
+relaxNotNull('qc_checks', 'work_order_id');
+addColumnIfMissing('batches', 'po_receipt_id', 'INTEGER REFERENCES po_receipts(id) ON DELETE CASCADE');
+/*
+ * Here rather than in `schema.sql`, the `idx_batches_disposition` rule one
+ * paragraph up: that file runs before every migration, so an index naming a
+ * column `addColumnIfMissing` has not added yet refuses to open the database.
+ */
+db.exec('CREATE INDEX IF NOT EXISTS idx_batches_receipt ON batches(po_receipt_id)');
 for (const t of ['settings', 'companies']) {
   addColumnIfMissing(t, 'batch_pattern', "TEXT NOT NULL DEFAULT 'B/{FY}/{SEQ}'");
   addColumnIfMissing(t, 'coa_pattern', "TEXT NOT NULL DEFAULT 'COA/{FY}/{SEQ}'");

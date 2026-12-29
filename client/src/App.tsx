@@ -253,6 +253,13 @@ export const routes: RouteObject[] = [
       { path: '/work-orders/:id/qc/:checkId', element: <Needs fn="qc" level="full"><QcCheckFormPage /></Needs> },
       { path: '/work-orders/:id/coa/:batchId', element: <Needs fn="qc" level="full"><QcCheckFormPage /></Needs> },
       { path: '/work-orders/:id/certify', element: <Needs fn="qc" level="full"><QcCheckFormPage certify /></Needs> },
+      /*
+       * The third act the readings page performs: inspecting a **delivery**
+       * of goods bought in, which has no job behind it (2026-12-29). Its own
+       * path rather than a query flag, so the address bar says which of the
+       * three is happening — the reason `/certify` is a route too.
+       */
+      { path: '/goods-in/:id/certify', element: <Needs fn="qc" level="full"><QcCheckFormPage goodsIn /></Needs> },
       { path: '/quality', element: <Needs fn="qc"><QualityPage /></Needs> },
       { path: '/despatches', element: <Needs fn="dispatch"><DespatchesPage /></Needs> },
       { path: '/despatches/new', element: <Needs fn="dispatch" level="full"><DespatchFormPage /></Needs> },

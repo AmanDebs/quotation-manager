@@ -6,7 +6,7 @@ import { db } from '../db/connection.js';
 import { amountInWords } from './amountInWords.js';
 import { round2, isPieceBasis, piecesPerBillingUnitOf, piecesOrdered, piecesOf, computeTotals, discountPctShown } from './totals.js';
 import { invoiceReceivable, proformaAdvance, orderAdvance } from './receivables.js';
-import { batchById, lotsUnderCoa, batchesOnDespatch, batchesOnCreditNote } from './batch.js';
+import { batchById, lotsUnderCoa, batchesOnDespatch, batchesOnCreditNote, LOT_COMPANY } from './batch.js';
 import { getCompany, defaultCompany } from './companies.js';
 import { fmtDate, fmtNum } from './format.js';
 import { coaHeaderFields, printedCoaFields } from './coaHeader.js';
@@ -3475,15 +3475,17 @@ export function buildCoaPdf(batchId: number): TDocumentDefinitions {
    */
   const lots = lotsUnderCoa(batchId);
 
-  const wo = db.prepare(
-    `SELECT w.*, o.number AS order_number, o.customer_id, o.company_id, o.po_number,
-            p.name AS product_name, p.unit AS product_unit
-       FROM work_orders w
-       JOIN orders o ON o.id = w.order_id
-       LEFT JOIN products p ON p.id = w.product_id
-      WHERE w.id = ?`
-  ).get(b.work_order_id) as Row;
-  const s = companyProfile(wo.company_id);
+  /*
+   * **The company, and nothing else** — every other fact on this certificate
+   * comes from `coaHeaderFields`, which is what makes the page and the tick
+   * list one document. Through `LOT_COMPANY` since 2026-12-29, because a lot
+   * may have arrived rather than run and so have no job to read it off: the
+   * old join answered no row for such a lot and the builder threw.
+   */
+  const company = Number((db.prepare(
+    `SELECT ${LOT_COMPANY('b')} AS company_id FROM batches b WHERE b.id = ?`
+  ).get(batchId) as { company_id: number | null } | undefined)?.company_id ?? 1);
+  const s = companyProfile(company);
 
   /*
    * The check each lot was certified on: its latest one that reached a
