@@ -13,6 +13,7 @@
     "check-series": "tsx src/db/checkSeries.ts",
     "check-bank": "tsx src/db/checkBank.ts",
     "check-made-here": "tsx src/db/checkMadeHere.ts",
+    "check-invoices": "tsx src/db/checkInvoices.ts",
     "reset-book": "tsx src/db/resetBook.ts"
   },
   "dependencies": {
