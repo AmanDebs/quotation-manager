@@ -6,7 +6,7 @@ import { fiscalYearRange } from '../services/numbering.js';
 import type { Response } from 'express';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import {
-  plannedReport, unscheduledReport, unscheduledOrders, dispatchReport, dueReport, dueFacet,
+  plannedReport, unscheduledReport, unscheduledOrders, scheduledOrders, dispatchReport, dueReport, dueFacet,
   DUE_FILTERABLE, bookReport,
   type ReportFilter, type Pivot, type PivotRow, type DueReport,
   type BookDoc, type BookGroupBy, type BookReport,
@@ -231,8 +231,17 @@ reportsRouter.get('/due/facet', requirePermission('payment'), (req: AuthedReques
   }));
 });
 
+/**
+ * The pivot, and beside it the orders behind it, each with its date — the
+ * same extension-of-one-payload rule *Yet to be scheduled* states below, and
+ * for its reason: the list is the rows the sheet is built from, so fetching
+ * the two separately would be two answers about one sheet that a filter
+ * change could leave out of step. The **export is untouched**, it being the
+ * pivot.
+ */
 reportsRouter.get('/planned', requirePermission('proforma'), (req: AuthedRequest, res) => {
-  res.json(plannedReport(filter(req, 'p.customer_id')));
+  const f = filter(req, 'p.customer_id');
+  res.json({ ...plannedReport(f), orders: scheduledOrders(f) });
 });
 
 /**

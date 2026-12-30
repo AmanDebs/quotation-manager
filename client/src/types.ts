@@ -1492,6 +1492,15 @@ export interface UnscheduledOrder {
  */
 export interface UnscheduledReport extends ReportPivot { orders?: UnscheduledOrder[] }
 
+export interface ScheduledOrder extends UnscheduledOrder {
+  /** The date this sheet has it under. */
+  planned: string;
+  /** Which fact answered: the order's own column, or the floor's plan. */
+  date_source: 'revised' | 'scheduled' | 'promised' | 'jobs';
+}
+
+export interface PlannedReport extends ReportPivot { orders?: ScheduledOrder[] }
+
 export type DueColour = 'red' | 'yellow' | 'green';
 export interface DueInvoice {
   id: number; number: string; date: string;

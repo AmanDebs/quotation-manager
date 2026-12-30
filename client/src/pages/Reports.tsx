@@ -6,7 +6,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type {
-  ReportPivot, DispatchReport, DueReport, DueInvoice, DueColour,
+  ReportPivot, DispatchReport, DueReport, DueInvoice, DueColour, PlannedReport,
   BookReport, BookDoc, PriceHistory, PriceSeries, PricePoint, Customer, Product,
   CustomerActivity, ActivityBand, UnscheduledReport,
 } from '../types';
@@ -19,6 +19,7 @@ import { BLUE, BLUE_PALE } from './Dashboard';
 import { PivotTable, type PivotTableProps, type PivotSheet } from '../components/PivotTable';
 import { useCompanies } from '../components/CompanySelect';
 import UnscheduledOrders from '../components/UnscheduledOrders';
+import ScheduledOrders from '../components/ScheduledOrders';
 import { useCan } from '../App';
 import { fmtMoney, fmtMoneyRound, fmtQty, fmtRate, rateBasis, fmtDate, fiscalYearRange, monthLabel, monthEnd, MONTHS } from '../lib/format';
 import { useUrlFilter } from '../lib/useUrlFilter';
@@ -546,14 +547,26 @@ function Pivot({ view, data, currencies, spoc, subtotals, listUrl }: {
   );
 
   if (view === 'planned') {
-    return sheets({
+    /*
+     * The orders behind the sheet, under the pivot, each with its date
+     * editable (2026-12-30). Narrowed by the **same SPOC filter** the sheet
+     * is, the rule the sibling list below follows: the list and the figures
+     * above it have to describe one set.
+     */
+    const planned = (data as PlannedReport).orders ?? [];
+    return (
+      <div className="space-y-4">
+        {sheets({
       columns: data.columns.map((d) => ({ key: d, label: dayLabel(d), title: d })),
       subtotalBySpoc: subtotals,
       rowHref: (r) => customer(r.customer_id),
       cellHref: (r) => proformas(r.customer_id, 'in_production'),
       totalHref: (r) => proformas(r.customer_id, 'in_production'),
       emptyMessage: 'Nothing booked with a production date. Give an order one under Yet to be scheduled and it appears here.',
-    }, "Each column is the sales order's revised production date (else its scheduled or promised one). A cell opens that customer's booked proformas.");
+    }, "Each column is the sales order's revised production date (else its scheduled or promised one). A cell opens that customer's booked proformas.")}
+        <ScheduledOrders orders={spoc ? planned.filter((o) => o.spoc === spoc) : planned} />
+      </div>
+    );
   }
   if (view === 'unscheduled') {
     /*

@@ -138,6 +138,18 @@ function scoped(f: ReportFilter, alias: string, extra: string[], params: unknown
  * to the second sheet for ever, whatever the floor had planned.
  */
 const PROD_DATE_SQL = `COALESCE(NULLIF(o.revised_date, ''), NULLIF(o.scheduled_date, ''), NULLIF(o.promised_date, ''), ${ORDER_JOB_END('o')}, '')`;
+/**
+ * Which of `PROD_DATE_SQL`'s four steps answered, so a row can say whether the
+ * date on it is the order's **own** statement or the floor's plan read through
+ * — `ORDER_DUE_SOURCE`'s rule, one expression over. Only ever asked of a row
+ * the expression could date, so `jobs` is the only remaining case.
+ */
+const PROD_DATE_SOURCE = `CASE
+  WHEN o.revised_date <> '' THEN 'revised'
+  WHEN o.scheduled_date <> '' THEN 'scheduled'
+  WHEN o.promised_date <> '' THEN 'promised'
+  ELSE 'jobs' END`;
+
 const OPEN_ORDER_SQL = `o.status NOT IN ('completed', 'cancelled')`;
 
 const PIVOT_SELECT = `p.customer_id, c.name AS customer_name, p.prepared_by AS spoc, p.currency`;
@@ -247,6 +259,44 @@ export function unscheduledOrders(f: ReportFilter): UnscheduledOrder[] {
        ${q.where}
       ORDER BY o.date, o.id`
   ).all(...(q.params as never[])) as unknown as UnscheduledOrder[];
+}
+
+export interface ScheduledOrder extends UnscheduledOrder {
+  /** The date this sheet has it under — `PROD_DATE_SQL`'s own answer. */
+  planned: string;
+  /** Which step of that expression answered. */
+  date_source: 'revised' | 'scheduled' | 'promised' | 'jobs';
+}
+
+/**
+ * The orders **behind** *Planned for production*, one row each, so a date can
+ * be corrected from the sheet that shows it (2026-12-30, the client: *"I want
+ * to change the dates on this page directly and its gets updated
+ * everywhere"*).
+ *
+ * `unscheduledOrders` read the other way: the same booked proformas, over the
+ * same joins and the same scope, differing only in whether `PROD_DATE_SQL`
+ * could date them — so the two lists partition that set exactly as the two
+ * pivots do, and a row moves from one to the other by being given a date.
+ */
+export function scheduledOrders(f: ReportFilter): ScheduledOrder[] {
+  const q = scoped(f, 'p', [
+    `p.status <> 'cancelled'`, OPEN_ORDER_SQL, `${PROD_DATE_SQL} <> ''`,
+  ], []);
+  return db.prepare(
+    `SELECT o.id AS order_id, o.number, o.date, p.customer_id, c.name AS customer_name,
+            p.prepared_by AS spoc, p.currency, o.grand_total AS total,
+            ${PROD_DATE_SQL} AS planned, ${PROD_DATE_SOURCE} AS date_source,
+            (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id AND oi.is_charge = 0) AS lines,
+            (SELECT COUNT(*) FROM work_orders w WHERE w.order_id = o.id) AS jobs_total,
+            (SELECT COUNT(*) FROM work_orders w
+              WHERE w.order_id = o.id AND w.status NOT IN ('done', 'cancelled')) AS jobs_plannable
+       FROM proforma_invoices p
+       JOIN customers c ON c.id = p.customer_id
+       JOIN orders o ON o.id = p.order_id
+       ${q.where}
+      ORDER BY planned, o.id`
+  ).all(...(q.params as never[])) as unknown as ScheduledOrder[];
 }
 
 /**

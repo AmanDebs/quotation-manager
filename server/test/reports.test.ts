@@ -3,7 +3,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { db } from '../src/db/connection.js';
 import {
-  plannedReport, unscheduledReport, dispatchReport, dueReport, monthsBetween,
+  plannedReport, unscheduledReport, unscheduledOrders, scheduledOrders, dispatchReport, dueReport, monthsBetween,
   dueColour, daysBetween, addDaysIso, bookReport, dueFacet, DUE_FILTERABLE,
   type ReportFilter, type BookDoc,
 } from '../src/services/reports.js';
@@ -116,6 +116,80 @@ describe('yet to be scheduled', () => {
     pi(c, { status: 'draft' });
     pi(c, { status: 'cancelled' });
     assert.equal(rowsOf(unscheduledReport(ALL), c).length, 0);
+  });
+
+  /*
+   * The rows behind *Planned for production*, so a date can be corrected from
+   * the sheet that shows it (2026-12-30). The group is mostly about the two
+   * lists partitioning one set, and about which fact each row says answered —
+   * a planner overriding the floor's plan must be able to see that they are.
+   */
+  test('lists one row per order with the date the sheet has it under', () => {
+    const c = makeCustomer();
+    const o = order(c, { revised: '2026-09-20' });
+    pi(c, { status: 'in_production', orderId: o, total: 1 });
+    const got = scheduledOrders(ALL).filter((r) => r.customer_id === c);
+    assert.equal(got.length, 1);
+    assert.equal(got[0].order_id, o);
+    assert.equal(got[0].planned, '2026-09-20');
+    assert.equal(got[0].date_source, 'revised');
+  });
+
+  test('the two lists partition the booked proformas exactly', () => {
+    const c = makeCustomer();
+    const dated = order(c, { revised: '2026-09-20' });
+    const undated = order(c);
+    pi(c, { status: 'in_production', orderId: dated, total: 1 });
+    pi(c, { status: 'in_production', orderId: undated, total: 10 });
+    // Closed, so on neither list however it is dated.
+    pi(c, { status: 'in_production', orderId: order(c, { status: 'completed', revised: '2026-09-20' }), total: 100 });
+    const mine = (rows: { customer_id: number; order_id: number }[]) =>
+      rows.filter((r) => r.customer_id === c).map((r) => r.order_id).sort();
+    assert.deepEqual(mine(scheduledOrders(ALL)), [dated]);
+    assert.deepEqual(mine(unscheduledOrders(ALL)), [undated]);
+  });
+
+  test('each row says which fact gave it its date', () => {
+    const c = makeCustomer();
+    const r = order(c, { revised: '2026-09-20', scheduled: '2026-09-10', promised: '2026-09-05' });
+    const sc = order(c, { scheduled: '2026-09-11' });
+    const pr = order(c, { promised: '2026-09-12' });
+    for (const o of [r, sc, pr]) pi(c, { status: 'in_production', orderId: o, total: 1 });
+    const by = new Map(scheduledOrders(ALL).filter((x) => x.customer_id === c)
+      .map((x) => [x.order_id, [x.planned, x.date_source]]));
+    assert.deepEqual(by.get(r), ['2026-09-20', 'revised'], 'the revised date wins, and says so');
+    assert.deepEqual(by.get(sc), ['2026-09-11', 'scheduled']);
+    assert.deepEqual(by.get(pr), ['2026-09-12', 'promised']);
+  });
+
+  test("an order dated only by the floor is marked as the plant's plan", () => {
+    const c = makeCustomer();
+    const o = order(c);
+    db.prepare(
+      `INSERT INTO work_orders (number, order_id, order_line, qty_planned, status, planned_end)
+       VALUES (?, ?, 0, 100, 'released', '2026-10-05')`
+    ).run(`WO/R-${Date.now()}`, o);
+    pi(c, { status: 'in_production', orderId: o, total: 1 });
+    const got = scheduledOrders(ALL).filter((x) => x.customer_id === c);
+    assert.deepEqual(got.map((x) => [x.planned, x.date_source]), [['2026-10-05', 'jobs']],
+      'nothing on the order says a date, so the sheet is reading the jobs');
+  });
+
+  test('a cancelled proforma and a closed order are on neither list', () => {
+    const c = makeCustomer();
+    pi(c, { status: 'cancelled', orderId: order(c, { revised: '2026-09-20' }), total: 1 });
+    pi(c, { status: 'in_production', orderId: order(c, { status: 'cancelled', revised: '2026-09-20' }), total: 1 });
+    assert.deepEqual(scheduledOrders(ALL).filter((r) => r.customer_id === c), []);
+  });
+
+  test('the list is scoped and filtered exactly as the sheet is', () => {
+    const c = makeCustomer();
+    pi(c, { status: 'in_production', orderId: order(c, { revised: '2026-09-20', company: 1 }), total: 1 });
+    pi(c, { status: 'in_production', orderId: order(c, { revised: '2026-09-21', company: 2 }), total: 1, company: 2 });
+    const one = scheduledOrders({ ...ALL, companyId: 1 }).filter((r) => r.customer_id === c);
+    const two = scheduledOrders({ ...ALL, companyId: 2 }).filter((r) => r.customer_id === c);
+    assert.deepEqual([one.length, two.length], [1, 1], 'each company sees its own');
+    assert.equal(one[0].planned, '2026-09-20');
   });
 
   test('over booked proformas the two sheets are exact complements', () => {
