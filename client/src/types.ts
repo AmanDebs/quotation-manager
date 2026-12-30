@@ -1843,7 +1843,7 @@ export interface Invoice {
    * page draws no button at all rather than one that could only answer 404 —
    * the rule `despatches` beside it follows for its own cell.
    */
-  coas?: { batch_id: number; coa_no: string; coa_date: string; source: 'shipped' | 'billed' }[];
+  coas?: { batch_id: number; coa_no: string; coa_date: string; source: 'shipped' | 'billed' | 'arrival' }[];
   /** Typed due date; blank means the shipment's ETA stands in (the tracker's rule). */
   due_date?: string;
   remarks: string; tax_type: TaxType; status: string;

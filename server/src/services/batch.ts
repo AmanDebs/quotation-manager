@@ -311,6 +311,21 @@ export const LOT_ORDER = (b: string) => `COALESCE(
   (SELECT w.order_id FROM work_orders w WHERE w.id = ${b}.work_order_id),
   (SELECT order_id FROM (${PO_LINE_OF(b)})))`;
 
+/**
+ * **Which line of that order**, through the same two paths — the job's own
+ * `order_line`, or the purchase line's. Written beside `LOT_ORDER` rather
+ * than separately: a reader asking which order a lot is on and which line of
+ * it must get both from one walk, or it would place a lot on one order and a
+ * line of another.
+ */
+export const LOT_ORDER_LINE = (b: string) => `COALESCE(
+  (SELECT w.order_line FROM work_orders w WHERE w.id = ${b}.work_order_id),
+  (SELECT order_line FROM (${PO_LINE_OF(b)})))`;
+
+/** A job somebody cancelled made nothing anybody can certify; a delivery has no job. */
+const LOT_NOT_CANCELLED = (b: string) =>
+  `COALESCE((SELECT w.status FROM work_orders w WHERE w.id = ${b}.work_order_id), '') <> 'cancelled'`;
+
 const BATCH_ROWS = `SELECT b.*, u.name AS coa_issued_by_name, du.name AS disposition_by_name
        FROM batches b
        LEFT JOIN users u ON u.id = b.coa_issued_by
@@ -1027,8 +1042,8 @@ export interface InvoiceCoa {
   batch_id: number;
   coa_no: string;
   coa_date: string;
-  /** Which of the two readings answered, which is what the hover says. */
-  source: 'shipped' | 'billed';
+  /** Which reading answered, which is what the hover says. */
+  source: 'shipped' | 'billed' | 'arrival';
 }
 
 export function coasForInvoice(invoiceId: number): InvoiceCoa[] {
@@ -1055,11 +1070,19 @@ export function coasForInvoice(invoiceId: number): InvoiceCoa[] {
   const orderId = orderBehindInvoice(invoiceId);
   if (!orderId) return [];
   /*
-   * The lots made for the order lines this invoice bills. The position is
-   * taken over **every** line and the charges dropped afterwards, the chain's
-   * index rule — an invoice opening with freight bills its first goods line
-   * at position 1, and numbering after the filter would ask about the wrong
-   * job. A cancelled job made nothing anybody can certify.
+   * The lots certified for the order lines this invoice bills, **through
+   * either path** — the job that made them, or the delivery they arrived on.
+   * `LOT_ORDER` / `LOT_ORDER_LINE` is why: this reader joined `work_orders`
+   * INNER, which is right for a *gate* (a traded lot is paper-only, and five
+   * join clauses say so on purpose) and wrong here, because this offers a
+   * document to open rather than clearing anything. A bought-in line raises
+   * no job at all, so the inner join could never reach a certificate issued
+   * on arrival — which is the one those certificates exist to produce.
+   *
+   * The position is taken over **every** line and the charges dropped
+   * afterwards, the chain's index rule: an invoice opening with freight bills
+   * its first goods line at position 1, and numbering after the filter would
+   * ask about the wrong line.
    */
   const billed = db.prepare(
     `WITH billed_lines AS (
@@ -1068,15 +1091,27 @@ export function coasForInvoice(invoiceId: number): InvoiceCoa[] {
            FROM invoice_items ii WHERE ii.invoice_id = ?
        ) WHERE is_charge = 0
      )
-     SELECT b.coa_no AS coa_no, MIN(b.id) AS batch_id, MIN(b.coa_date) AS coa_date
+     SELECT b.coa_no AS coa_no, MIN(b.id) AS batch_id, MIN(b.coa_date) AS coa_date,
+            MAX(CASE WHEN b.work_order_id IS NOT NULL THEN 1 ELSE 0 END) AS made
        FROM batches b
-       JOIN work_orders w ON w.id = b.work_order_id
-       JOIN billed_lines bl ON bl.line = w.order_line
-      WHERE w.order_id = ? AND w.status <> 'cancelled' AND ${certifiedSql()}
+       JOIN billed_lines bl ON bl.line = ${LOT_ORDER_LINE('b')}
+      WHERE ${LOT_ORDER('b')} = ? AND ${certifiedSql()} AND ${LOT_NOT_CANCELLED('b')}
       GROUP BY b.coa_no
       ORDER BY MIN(b.coa_date), b.coa_no`
   ).all(invoiceId, orderId) as Record<string, unknown>[];
-  return pick(billed, 'billed');
+  /*
+   * A group of nothing but deliveries was inspected rather than made, and the
+   * hover must not say otherwise — a certificate wearing the wrong verb is
+   * the wrong-wording defect this codebase records as a real one. One made lot
+   * in the group is enough to call the whole of it made, which is the
+   * conservative way round.
+   */
+  return billed.map((r) => ({
+    batch_id: Number(r.batch_id),
+    coa_no: String(r.coa_no ?? ''),
+    coa_date: String(r.coa_date ?? ''),
+    source: (Number(r.made) ? 'billed' : 'arrival') as InvoiceCoa['source'],
+  }));
 }
 
 /** The sales order an invoice bills against, or null — `dispatchProgress`'s own walk. */

@@ -667,7 +667,11 @@ export default function InvoiceFormPage() {
                         title={`${c.coa_no}${c.coa_date ? ` · ${fmtDate(c.coa_date)}` : ''} — ${
                           c.source === 'shipped'
                             ? 'the lots that went out under this invoice'
-                            : 'the lots made for the lines this invoice bills'}`}
+                            : c.source === 'arrival'
+                              // Bought in, so nothing here was made: saying so
+                              // would put the wrong verb on a real certificate.
+                              ? 'the goods inspected on arrival for the lines this invoice bills'
+                              : 'the lots made for the lines this invoice bills'}`}
                       >
                         <Button variant="secondary">
                           🔬 {existing!.coas!.length > 1 ? c.coa_no : 'COA'}

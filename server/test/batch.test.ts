@@ -673,6 +673,120 @@ describe('the certificates covering an invoice', () => {
     return id;
   }
 
+  /** A supplier to buy from; `purchase_orders.supplier_id` is NOT NULL. */
+  const supplier = () => Number((db.prepare(
+    'INSERT INTO suppliers (name) VALUES (?) RETURNING id'
+  ).get(`Supplier ${next()}`) as { id: number }).id);
+
+  /**
+   * A lot that arrived on a purchase raised **for** that sales order line
+   * (`po_items.order_id`/`order_line`) and was certified on arrival — the
+   * 2026-12-29 goods-in flow. It carries no work order at all, which is the
+   * whole point: a bought-in line raises none.
+   */
+  function arrival(orderId: number, orderLine: number, coaNo: string, date = '2026-12-11'): number {
+    const poId = Number((db.prepare(
+      `INSERT INTO purchase_orders (number, date, supplier_id, company_id, currency, tax_type)
+       VALUES (?, '2026-12-01', ?, 1, 'INR', 'igst') RETURNING id`
+    ).get(`PO/B-${next()}`, supplier()) as { id: number }).id);
+    db.prepare(
+      `INSERT INTO po_items (po_id, description, qty, unit, rate, amount, order_id, order_line, sort_order)
+       VALUES (?, 'Bought cap', 100, 'unit', 1, 100, ?, ?, 0)`
+    ).run(poId, orderId, orderLine);
+    const rId = Number((db.prepare(
+      "INSERT INTO po_receipts (po_id, po_line, date, qty) VALUES (?, 0, '2026-12-05', 100) RETURNING id"
+    ).get(poId) as { id: number }).id);
+    const bId = Number((db.prepare(
+      "INSERT INTO batches (number, po_receipt_id, date) VALUES (?, ?, '2026-12-05') RETURNING id"
+    ).get(`GI-${next()}`, rId) as { id: number }).id);
+    db.prepare('UPDATE batches SET coa_no = ?, coa_date = ? WHERE id = ?').run(coaNo, date, bId);
+    return bId;
+  }
+
+  test('a certificate issued on arrival is offered — a traded line has no job', () => {
+    const j = job();
+    arrival(j.orderId, 0, 'COA/26-27/301');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    const out = coasForInvoice(inv);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].coa_no, 'COA/26-27/301');
+    assert.equal(out[0].source, 'arrival', 'nothing here was made');
+  });
+
+  test('an arrival certificate on a line the invoice does not bill is not offered', () => {
+    const j = job();
+    db.prepare(
+      `INSERT INTO order_items (order_id, description, qty, unit, unit_price, amount, total_pcs, sort_order)
+       VALUES (?, 'Second', 100, 'per 1000', 10, 1000, 100000, 1)`
+    ).run(j.orderId);
+    arrival(j.orderId, 1, 'COA/26-27/302');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test("an arrival certificate on another customer's order is not offered", () => {
+    const mine = job();
+    const theirs = job();
+    arrival(theirs.orderId, 0, 'COA/26-27/303');
+    const inv = invoiceOn(mine.orderId, custOf(mine.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test('a drafted arrival certificate is never offered', () => {
+    const j = job();
+    const b = arrival(j.orderId, 0, 'COA/26-27/304');
+    db.prepare("UPDATE batches SET coa_status = 'draft' WHERE id = ?").run(b);
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test('a delivery bought against no sales order is not offered', () => {
+    const j = job();
+    const poId = Number((db.prepare(
+      `INSERT INTO purchase_orders (number, date, supplier_id, company_id, currency, tax_type)
+       VALUES (?, '2026-12-01', ?, 1, 'INR', 'igst') RETURNING id`
+    ).get(`PO/B-${next()}`, supplier()) as { id: number }).id);
+    db.prepare(
+      `INSERT INTO po_items (po_id, description, qty, unit, rate, amount, sort_order)
+       VALUES (?, 'Resin, for the factory at large', 100, 'kg', 1, 100, 0)`
+    ).run(poId);
+    const rId = Number((db.prepare(
+      "INSERT INTO po_receipts (po_id, po_line, date, qty) VALUES (?, 0, '2026-12-05', 100) RETURNING id"
+    ).get(poId) as { id: number }).id);
+    const bId = Number((db.prepare(
+      "INSERT INTO batches (number, po_receipt_id, date) VALUES (?, ?, '2026-12-05') RETURNING id"
+    ).get(`GI-${next()}`, rId) as { id: number }).id);
+    db.prepare("UPDATE batches SET coa_no = 'COA/26-27/305', coa_date = '2026-12-11' WHERE id = ?").run(bId);
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test('a made lot and an arrival one on the same invoice are both offered', () => {
+    const j = job();
+    db.prepare(
+      `INSERT INTO order_items (order_id, description, qty, unit, unit_price, amount, total_pcs, sort_order)
+       VALUES (?, 'Second', 100, 'per 1000', 10, 1000, 100000, 1)`
+    ).run(j.orderId);
+    certify(j.woId, 'COA/26-27/306', '2026-12-10');
+    arrival(j.orderId, 1, 'COA/26-27/307', '2026-12-11');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }, { line: 1 }]);
+    const out = coasForInvoice(inv);
+    assert.deepEqual(out.map((c) => [c.coa_no, c.source]), [
+      ['COA/26-27/306', 'billed'],
+      ['COA/26-27/307', 'arrival'],
+    ], 'oldest first, each saying how it was reached');
+  });
+
+  test('an arrival lot named on a trip is still the shipped reading', () => {
+    const j = job();
+    const b = arrival(j.orderId, 0, 'COA/26-27/308');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    trip(j.orderId, inv, [b]);
+    const out = coasForInvoice(inv);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].source, 'shipped', 'what actually travelled is the more exact answer');
+  });
+
   test('nothing certified anywhere is no certificate', () => {
     const j = job();
     batch(j.woId);
