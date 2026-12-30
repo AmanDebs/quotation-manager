@@ -122,6 +122,14 @@ export interface TrackerSummary {
   completed: number;
   /** Per currency, never summed across them. */
   by_currency: { currency: string; invoiced: number; balance: number }[];
+  /**
+   * Every currency the book holds under the *other* filters — the facet rule,
+   * measured with the currency filter itself left out, or picking one would
+   * narrow the list to the one already picked and the choice could never be
+   * undone. Not the same list as `by_currency`, which is what the filtered
+   * rows came to.
+   */
+  currencies: string[];
 }
 
 export type TrackerStatus = 'pending' | 'completed';
@@ -251,8 +259,14 @@ export function trackerRows(invoices: InvoiceHead[], withShipments: boolean): Tr
   });
 }
 
-/** Figures over the whole filtered set, never the page. */
-export function trackerSummary(rows: TrackerRow[]): TrackerSummary {
+/**
+ * Figures over the whole filtered set, never the page.
+ *
+ * `currencies` is handed in rather than read off `rows`, for the reason the
+ * field's own note gives: it is measured without the currency filter, which
+ * only the caller holding the query can do.
+ */
+export function trackerSummary(rows: TrackerRow[], currencies: string[] = []): TrackerSummary {
   const by = new Map<string, { invoiced: number; balance: number }>();
   let pending = 0;
   for (const r of rows) {
@@ -267,5 +281,6 @@ export function trackerSummary(rows: TrackerRow[]): TrackerSummary {
     pending,
     completed: rows.length - pending,
     by_currency: [...by].map(([currency, c]) => ({ currency, ...c })).sort((a, b) => a.currency.localeCompare(b.currency)),
+    currencies,
   };
 }

@@ -10,7 +10,7 @@ import { carrierName } from '../services/carriers.js';
 import { buildXlsx, attachmentName, type Column } from '../services/xlsx.js';
 import { allows } from '../middleware/auth.js';
 import { pageRequest } from '../services/pagination.js';
-import { trackerRows, trackerSummary, type TrackerRow, type TrackerShipment } from '../services/invoiceTracker.js';
+import { trackerRows, trackerSummary, type TrackerRow, type TrackerShipment, type TrackerStatus } from '../services/invoiceTracker.js';
 
 export const paymentsRouter = Router();
 
@@ -113,7 +113,7 @@ function registerSummary(sql: string, params: unknown[]) {
  * spreadsheet export, the rule every list here follows. See the service for
  * why the status filter and the paging happen after the fetch.
  */
-function trackerAll(req: AuthedRequest): TrackerRow[] {
+function trackerWhere(req: AuthedRequest, except?: 'currency'): { where: string[]; params: unknown[] } {
   const where: string[] = [];
   const params: unknown[] = [];
   const scope = scopeClause(req, 'i.customer_id');
@@ -122,12 +122,60 @@ function trackerAll(req: AuthedRequest): TrackerRow[] {
   if (req.query.from) { where.push('i.date >= ?'); params.push(String(req.query.from)); }
   if (req.query.to) { where.push('i.date <= ?'); params.push(String(req.query.to)); }
   if (Number(req.query.customer_id) > 0) { where.push('i.customer_id = ?'); params.push(Number(req.query.customer_id)); }
+  /*
+   * One currency, so the strip states one balance rather than three
+   * (2026-12-30). In the WHERE rather than after the fetch, unlike the status
+   * below, because it is a column on the invoice — so the summary and the
+   * download narrow with the rows for free. A currency the book does not hold
+   * is **applied and matches nothing** rather than ignored, which is the
+   * honest answer where `export=2` is not: that key has two values and a third
+   * means nothing, where `JPY` is a well-formed currency this book happens not
+   * to have. The picker only ever offers real ones.
+   */
+  const currency = String(req.query.currency ?? '').trim().toUpperCase();
+  if (except !== 'currency' && currency) { where.push('i.currency = ?'); params.push(currency); }
   // Number, customer, or the references a forwarder emails about.
   const search = searchClause(
     ['i.number', 'c.name', "(SELECT group_concat(bl_no || ' ' || container_no, ' ') FROM despatches d WHERE d.invoice_id = i.id)"],
     String(req.query.q ?? ''),
   );
   if (search.sql) { where.push(search.sql); params.push(...search.params); }
+  return { where, params };
+}
+
+/**
+ * The currencies this book holds under every filter **but** the currency one
+ * — the facet rule: a list narrowed by its own filter offers only what is
+ * already picked, and the choice could never be undone.
+ */
+function trackerCurrencies(req: AuthedRequest): string[] {
+  const { where, params } = trackerWhere(req, 'currency');
+  const rows = db.prepare(
+    `SELECT DISTINCT i.currency AS currency
+       FROM commercial_invoices i LEFT JOIN customers c ON c.id = i.customer_id
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY i.currency`
+  ).all(...(params as never[])) as { currency: string }[];
+  return rows.map((r) => String(r.currency || '')).filter(Boolean);
+}
+
+/**
+ * **A settled invoice is hidden unless it is asked for** (2026-12-30, the
+ * client: *"Hide completed payments"*). This page is a to-do — what is still
+ * owed and by when — and on a book of 56 invoices 24 of them were settled
+ * rows nobody acts on. The quotation list's own `SHOWN_BY_DEFAULT` rule: the
+ * default applies **only when nothing was asked for**, naming a status shows
+ * exactly what was named, and `all` shows everything.
+ */
+function trackerStatusFilter(req: AuthedRequest): TrackerStatus | null {
+  const status = String(req.query.status ?? '').trim();
+  if (status === 'all') return null;
+  if (status === 'completed') return 'completed';
+  return 'pending';
+}
+
+function trackerAll(req: AuthedRequest): TrackerRow[] {
+  const { where, params } = trackerWhere(req);
   const invoices = db.prepare(
     `SELECT i.id, i.number, i.date, i.customer_id, COALESCE(c.name, '') AS customer_name,
             i.currency, i.is_export, i.grand_total, i.due_date,
@@ -138,10 +186,9 @@ function trackerAll(req: AuthedRequest): TrackerRow[] {
   ).all(...(params as never[])) as unknown as Parameters<typeof trackerRows>[0];
   // The sea leg is the despatch register's; absent, not empty, for a caller
   // who may not read it — decided here, never by the client.
-  let rows = trackerRows(invoices, allows(req, 'dispatch'));
-  const status = String(req.query.status ?? '');
-  if (status === 'pending' || status === 'completed') rows = rows.filter((r) => r.status === status);
-  return rows;
+  const rows = trackerRows(invoices, allows(req, 'dispatch'));
+  const status = trackerStatusFilter(req);
+  return status ? rows.filter((r) => r.status === status) : rows;
 }
 
 paymentsRouter.get('/tracker/export', (req: AuthedRequest, res) => {
@@ -198,7 +245,7 @@ paymentsRouter.get('/tracker', (req: AuthedRequest, res) => {
   const pages = Math.max(1, Math.ceil(all.length / p.limit));
   const page = Math.min(p.page, pages);
   const rows = all.slice((page - 1) * p.limit, page * p.limit);
-  res.json({ rows, total: all.length, page, pages, limit: p.limit, summary: trackerSummary(all) });
+  res.json({ rows, total: all.length, page, pages, limit: p.limit, summary: trackerSummary(all, trackerCurrencies(req)) });
 });
 
 paymentsRouter.get('/', (req: AuthedRequest, res) => {

@@ -1747,6 +1747,12 @@ export interface TrackerRow {
 export interface TrackerSummary {
   invoices: number; pending: number; completed: number;
   by_currency: { currency: string; invoiced: number; balance: number }[];
+  /**
+   * The currencies the book holds under every filter **but** the currency one,
+   * so picking one does not narrow the choice to itself. Optional for a server
+   * not yet redeployed, which then simply draws no picker.
+   */
+  currencies?: string[];
 }
 
 export interface Proforma {

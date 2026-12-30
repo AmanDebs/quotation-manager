@@ -36,7 +36,11 @@ function Totals({ summary }: { summary: TrackerSummary }) {
     <div className="ml-auto flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
       <span className="text-slate-500">
         {summary.invoices} invoice{summary.invoices === 1 ? '' : 's'}
-        {summary.pending > 0 && <span className="text-amber-700"> · {summary.pending} pending</span>}
+        {/* Said only where it is not the count beside it: on the default view,
+            which hides the settled ones, *32 invoices · 32 pending* is one
+            figure printed twice. */}
+        {summary.pending > 0 && summary.pending !== summary.invoices
+          && <span className="text-amber-700"> · {summary.pending} pending</span>}
       </span>
       {summary.by_currency.map((c) => (
         <span key={c.currency} className="tabular-nums" title={`Invoiced ${fmtMoney(c.invoiced, c.currency)}`}>
@@ -305,6 +309,7 @@ export default function InvoiceTracker() {
   const [kind, setKind] = useUrlFilter('export');
   const [status, setStatus] = useUrlFilter('status');
   const [customer, setCustomer] = useUrlFilter('customer_id');
+  const [currency, setCurrency] = useUrlFilter('currency');
   const [from, setFrom] = useUrlFilter('from');
   const [to, setTo] = useUrlFilter('to');
   const [q, setQ] = useUrlFilter('q');
@@ -314,6 +319,7 @@ export default function InvoiceTracker() {
   if (kind) query.set('export', kind);
   if (status) query.set('status', status);
   if (customer) query.set('customer_id', customer);
+  if (currency) query.set('currency', currency);
   if (from) query.set('from', from);
   if (to) query.set('to', to);
   if (q) query.set('q', q);
@@ -329,7 +335,30 @@ export default function InvoiceTracker() {
   // Drawn only when the server sent it: absent means the caller may not read it.
   const withSea = rows.some((r) => r.shipments !== undefined);
   const editable = canDispatch || canInvoice;
-  const filtered = !!(kind || status || customer || from || to || q);
+  /*
+   * The server measures this without the currency filter, so picking one
+   * leaves the list whole — but `|| currency` all the same: narrowing by
+   * customer *and* currency can leave one, and a filter still set on a
+   * control that has disappeared is one nobody can see or clear.
+   */
+  const currencyOptions = list.summary?.currencies ?? [];
+  /*
+   * A blank status is now the *pending* default rather than no filter, so the
+   * three empty states are three different facts: nothing matches what was
+   * asked for, nothing is pending (every invoice settled), or there are no
+   * invoices at all.
+   */
+  const narrowed = !!(kind || customer || currency || from || to || q || status === 'completed');
+  /*
+   * `currencies` is measured without the status filter, so an empty list is
+   * *no invoices at all* rather than *none pending* — which is what stops a
+   * fresh book reading "every invoice on file has been settled". Undefined
+   * means a server that predates the key, where the old sentence stands.
+   */
+  const anyInvoices = list.summary?.currencies === undefined || currencyOptions.length > 0;
+  const empty = narrowed ? 'Nothing matches those filters.'
+    : (status === 'all' || !anyInvoices) ? 'No commercial invoices raised yet.'
+    : 'Nothing is pending — every invoice on file has been settled.';
 
   return (
     <div>
@@ -339,15 +368,29 @@ export default function InvoiceTracker() {
           <option value="1">Export</option>
           <option value="0">Domestic</option>
         </Select>
+        {/* A settled invoice is hidden unless it is asked for: this page is a
+            to-do, and the blank value is the default rather than *no filter*
+            — the quotation list's own `SHOWN_BY_DEFAULT` rule, which is why
+            *all* is a value here and not an empty one. */}
         <Select className="w-40" value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">Pending and completed</option>
-          <option value="pending">Pending</option>
+          <option value="">Pending</option>
           <option value="completed">Completed</option>
+          <option value="all">Pending and completed</option>
         </Select>
         <Select className="w-52" value={customer} onChange={(e) => setCustomer(e.target.value)}>
           <option value="">All customers</option>
           {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </Select>
+        {/* Drawn only on a book that holds more than one, where it is the
+            difference between three balance figures in the strip and the one
+            somebody came to read. The list is the server's, measured with this
+            filter left out, so picking one does not empty the choice. */}
+        {(currencyOptions.length > 1 || currency) && (
+          <Select className="w-32" value={currency} onChange={(e) => setCurrency(e.target.value)}>
+            <option value="">All currencies</option>
+            {currencyOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+          </Select>
+        )}
         <Input type="date" className="w-40" value={from} onChange={(e) => setFrom(e.target.value)} />
         <span className="text-sm text-slate-400">to</span>
         <Input type="date" className="w-40" value={to} onChange={(e) => setTo(e.target.value)} />
@@ -358,7 +401,7 @@ export default function InvoiceTracker() {
 
       <Card className="overflow-x-auto">
         {rows.length === 0 ? (
-          <EmptyState message={filtered ? 'Nothing matches those filters.' : 'No commercial invoices raised yet.'} />
+          <EmptyState message={empty} />
         ) : (
           <table className="w-full text-sm">
             <thead>
