@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { UnscheduledOrder } from '../types';
-import { Card, ErrorText, DateCell, DATE_BOX, TH_CLASS } from './ui';
+import { Card, ErrorText, DateCell, TH_CLASS } from './ui';
 import { fmtDate, fmtMoney } from '../lib/format';
 import { useCan } from '../App';
 
@@ -25,12 +25,25 @@ import { useCan } from '../App';
  * cell's own hover.
  */
 
-/** Why this order cannot be given a date, or `null` where it can. */
-function blocked(o: UnscheduledOrder): string | null {
+/**
+ * Why there is **no job to schedule** on this order, or `null` where there is.
+ *
+ * It used to mean *cannot be given a date at all*, and such a row was drawn
+ * with its reason and no box — which left a bought-in order stuck on this
+ * sheet for ever, since it has no job by nature and nothing else could date
+ * it. That was recorded as a pre-existing gap when the schedule press was
+ * built; it is closed here (2026-12-31, the client: *"Add the same date
+ * editing to the yet to be scheduled sheet"*), because the press the planned
+ * sheet gained writes the order's **own** revised production date and so
+ * needs no job at all.
+ */
+function noJobs(o: UnscheduledOrder): string | null {
   if (o.jobs_total === 0) {
-    return 'No work order to date — its goods lines are bought in rather than made here, so their dates come from the purchase order that buys them.';
+    return 'Bought in rather than made here, so there is no work order to date — a date typed here is recorded on the sales order itself.';
   }
-  if (o.jobs_plannable === 0) return 'Every job on this order is finished or cancelled.';
+  if (o.jobs_plannable === 0) {
+    return 'Every job on this order is finished or cancelled — a date typed here is recorded on the sales order itself.';
+  }
   return null;
 }
 
@@ -61,6 +74,26 @@ export default function UnscheduledOrders({ orders, confirmed }: {
     onError: (e: Error) => setError(e.message),
   });
 
+  /*
+   * The other half: an order with no job to schedule is given the date on the
+   * **sales order** instead — `revised_date`, the top of `PROD_DATE_SQL` and
+   * of `ORDER_DUE`, which is what the planned sheet's own card writes. One
+   * card, two acts, because the two orders genuinely differ: where there are
+   * jobs, dating and releasing them is the better answer and is left alone.
+   */
+  const state = useMutation({
+    mutationFn: ({ id, date }: { id: number; date: string }) =>
+      api.patch(`/api/orders/${id}/production-dates`, { revised_date: date }),
+    onSuccess: () => {
+      setError('');
+      setEditing(null);
+      for (const key of ['report', 'orders', 'order-lines', 'dashboard']) {
+        qc.invalidateQueries({ queryKey: [key] });
+      }
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+
   // `order: full` is what the route needs. Without it the card is absent
   // rather than drawn with dead cells: the pivot above is the whole of what
   // this tab is for anybody who cannot schedule.
@@ -70,7 +103,9 @@ export default function UnscheduledOrders({ orders, confirmed }: {
     <Card title={`Orders waiting for a production date (${orders.length})`}>
       <p className="px-1 pb-3 text-xs text-slate-500">
         Pick a date and every job on that order is dated to finish by it — each start worked back
-        from what that job has left to make — and released to the floor.
+        from what that job has left to make — and released to the floor. An order with no job to
+        schedule takes the date on the sales order itself, which is what the planned sheet reads.
+        Either way the row then moves to <em>Planned for production</em>.
       </p>
       {error && <div className="mb-2"><ErrorText error={error} /></div>}
       <div className="overflow-x-auto">
@@ -89,8 +124,9 @@ export default function UnscheduledOrders({ orders, confirmed }: {
           </thead>
           <tbody>
             {orders.map((o) => {
-              const why = blocked(o);
-              const busy = schedule.isPending && schedule.variables?.id === o.order_id;
+              const why = noJobs(o);
+              const busy = (schedule.isPending && schedule.variables?.id === o.order_id)
+                || (state.isPending && state.variables?.id === o.order_id);
               return (
                 <tr key={o.order_id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/60">
                   <td className="px-2 py-1.5 whitespace-nowrap">
@@ -110,32 +146,41 @@ export default function UnscheduledOrders({ orders, confirmed }: {
                   <td className="px-2 py-1.5 pr-4 text-right tabular-nums whitespace-nowrap">
                     {why ? <span className="text-slate-300">—</span> : o.jobs_plannable}
                   </td>
-                  <td className="px-2 py-1.5 pl-4">
+                  <td className="px-2 py-1.5 pl-4 whitespace-nowrap">
                     {/*
-                      * An order that cannot be scheduled is listed with its
-                      * reason and **no box** rather than omitted — the
-                      * `order.batches` rule, that a list silently missing what
-                      * somebody is looking for reads as a fault where one
-                      * saying why says what to do next.
+                      * **Every row takes a date**; only what the date does
+                      * differs. With jobs it dates and releases them, which is
+                      * the fuller act; without, it is recorded on the sales
+                      * order, which is the only thing such an order has. The
+                      * reason rides the hover and an amber marker beside it,
+                      * so the difference is visible rather than silent.
                       */}
-                    {why ? (
-                      <span className={`${DATE_BOX} w-auto text-[11px] text-amber-700`} title={why}>
-                        {o.jobs_total === 0 ? 'Bought in — no job to date' : 'Every job finished or cancelled'}
-                      </span>
-                    ) : busy ? (
+                    {busy ? (
                       <span className="text-slate-400">Saving…</span>
                     ) : (
-                      <DateCell
-                        value=""
-                        editable
-                        pending={false}
-                        open={editing === o.order_id}
-                        onOpen={() => { setError(''); setEditing(o.order_id); }}
-                        onClose={() => setEditing(null)}
-                        onChange={(v) => { if (v) schedule.mutate({ id: o.order_id, date: v }); }}
-                        blank={<span className="text-brand-600">Set</span>}
-                        title={`Date all ${o.jobs_plannable} job${o.jobs_plannable === 1 ? '' : 's'} on ${o.number} to finish by this day, and release them to the floor`}
-                      />
+                      <>
+                        <DateCell
+                          value=""
+                          editable
+                          pending={false}
+                          open={editing === o.order_id}
+                          onOpen={() => { setError(''); setEditing(o.order_id); }}
+                          onClose={() => setEditing(null)}
+                          onChange={(v) => {
+                            if (!v) return;
+                            (why ? state : schedule).mutate({ id: o.order_id, date: v });
+                          }}
+                          blank={<span className="text-brand-600">Set</span>}
+                          title={why
+                            ? `${why} Click to set it.`
+                            : `Date all ${o.jobs_plannable} job${o.jobs_plannable === 1 ? '' : 's'} on ${o.number} to finish by this day, and release them to the floor`}
+                        />
+                        {why && (
+                          <span className="ml-1.5 text-[10px] text-amber-700" title={why}>
+                            {o.jobs_total === 0 ? 'no job' : 'jobs closed'}
+                          </span>
+                        )}
+                      </>
                     )}
                   </td>
                 </tr>
