@@ -12,6 +12,7 @@ import { submit, decide, resetApprovalOnEdit, blockUnapprovedTransition , mayApp
 import { incompleteError, checkDocument } from '../services/documentChecks.js';
 import { invoiceReceivable } from '../services/receivables.js';
 import { invoiceOrderLine, orderHandoffHeader, billedPiecesByOrderLine } from '../services/documentChain.js';
+import { coasForInvoice } from '../services/batch.js';
 import { syncInvoiceStatus, syncInvoicesForProforma } from '../services/invoiceStatus.js';
 import { listBody } from '../services/pagination.js';
 import { searchClause } from '../services/search.js';
@@ -131,6 +132,19 @@ function getFull(id: number, req?: AuthedRequest) {
         ORDER BY d.date, d.id`
     ).all(id);
   }
+  /*
+   * The certificates covering the goods this invoice bills (2026-12-30), so
+   * the page can offer the paper that travels with them.
+   *
+   * **Gated on `qc`, deliberately not on `dispatch`** — the block above is the
+   * despatch register read backwards and is rightly kept from Sales, where a
+   * certificate is the quality desk's document and `/api/pdf/coa/:id` carries
+   * `fn: 'qc'` itself. Gating this on `dispatch` would hide it from exactly
+   * the people who send the invoice out. Absent, not empty, for a caller
+   * without the cell, so the client draws no button rather than one that can
+   * only answer 404.
+   */
+  if (req && allows(req, 'qc')) inv.coas = coasForInvoice(id);
   /**
    * Quantity variance against the source proforma — the 10% clause — computed
    * here for the client to show.

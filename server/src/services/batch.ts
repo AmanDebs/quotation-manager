@@ -1,6 +1,7 @@
 import { db } from '../db/connection.js';
 import { round2 } from './totals.js';
-import { checksForWorkOrder, checksForBatches, type QcCheck } from './qc.js';
+import { checksForWorkOrder, checksForBatches, certifiedSql, type QcCheck } from './qc.js';
+import { INVOICE_ORDER_LINE_SQL } from './documentChain.js';
 
 /**
  * A production run, and the certificate that clears it.
@@ -992,6 +993,90 @@ export function dispositionError(id: number, disposition: Disposition): string |
 export interface ReturnableBatch extends OrderBatch {
   /** The trips it went out on — a hint, not a gate; naming lots on a trip is optional. */
   trips: BatchTrip[];
+}
+
+/**
+ * The Certificates of Analysis covering the goods on an invoice.
+ *
+ * Asked for 2026-12-30 (*"Add a COA button on top right corner"*) — the
+ * invoice page could reach its own PDF, its packing lists and its credit
+ * notes, and not the certificate that clears the goods it bills, though the
+ * certificate has printed *this invoice's* number in its own header since
+ * 2026-10-21. This is that link read backwards.
+ *
+ * **Two readings, most specific first.** Where the trips billed under this
+ * invoice **name their lots**, those lots are what physically went under it
+ * and their certificates are the answer — nothing could be more exact.
+ * Naming lots on a trip is **optional** and nothing prefills it, though, so
+ * that reading is silent on most of this book; where it finds nothing the
+ * question falls back to *the lots made for the order lines this invoice
+ * bills*, by `invoice_items.order_line` and the chain's own index rule. The
+ * two-tier shape `lotsForLine` already has one level down, for its reason: the
+ * answer is as precise as the record allows and no more.
+ *
+ * **One entry per certificate, not per lot.** A number is written to every lot
+ * of a group in one act and the PDF gathers the group itself from any one of
+ * them, so ten lots under `COA/26-27/001` are one document and one button.
+ *
+ * **Issued only** (`certifiedSql`): a draft certifies nothing — the rule the
+ * QC gate and the lorry both apply — and a draft sent out beside an invoice
+ * is the one thing the watermark exists to prevent.
+ */
+export interface InvoiceCoa {
+  /** Any lot under the number; the PDF gathers the rest of the group itself. */
+  batch_id: number;
+  coa_no: string;
+  coa_date: string;
+  /** Which of the two readings answered, which is what the hover says. */
+  source: 'shipped' | 'billed';
+}
+
+export function coasForInvoice(invoiceId: number): InvoiceCoa[] {
+  const pick = (rows: Record<string, unknown>[], source: InvoiceCoa['source']): InvoiceCoa[] =>
+    rows.map((r) => ({
+      batch_id: Number(r.batch_id),
+      coa_no: String(r.coa_no ?? ''),
+      coa_date: String(r.coa_date ?? ''),
+      source,
+    }));
+
+  // The lots that actually travelled under this invoice.
+  const shipped = db.prepare(
+    `SELECT b.coa_no AS coa_no, MIN(b.id) AS batch_id, MIN(b.coa_date) AS coa_date
+       FROM despatches d
+       JOIN despatch_batches dbt ON dbt.despatch_id = d.id
+       JOIN batches b ON b.id = dbt.batch_id
+      WHERE d.invoice_id = ? AND ${certifiedSql()}
+      GROUP BY b.coa_no
+      ORDER BY MIN(b.coa_date), b.coa_no`
+  ).all(invoiceId) as Record<string, unknown>[];
+  if (shipped.length) return pick(shipped, 'shipped');
+
+  const orderId = orderBehindInvoice(invoiceId);
+  if (!orderId) return [];
+  /*
+   * The lots made for the order lines this invoice bills. The position is
+   * taken over **every** line and the charges dropped afterwards, the chain's
+   * index rule — an invoice opening with freight bills its first goods line
+   * at position 1, and numbering after the filter would ask about the wrong
+   * job. A cancelled job made nothing anybody can certify.
+   */
+  const billed = db.prepare(
+    `WITH billed_lines AS (
+       SELECT line FROM (
+         SELECT ${INVOICE_ORDER_LINE_SQL('ii')} AS line, ii.is_charge AS is_charge
+           FROM invoice_items ii WHERE ii.invoice_id = ?
+       ) WHERE is_charge = 0
+     )
+     SELECT b.coa_no AS coa_no, MIN(b.id) AS batch_id, MIN(b.coa_date) AS coa_date
+       FROM batches b
+       JOIN work_orders w ON w.id = b.work_order_id
+       JOIN billed_lines bl ON bl.line = w.order_line
+      WHERE w.order_id = ? AND w.status <> 'cancelled' AND ${certifiedSql()}
+      GROUP BY b.coa_no
+      ORDER BY MIN(b.coa_date), b.coa_no`
+  ).all(invoiceId, orderId) as Record<string, unknown>[];
+  return pick(billed, 'billed');
 }
 
 /** The sales order an invoice bills against, or null — `dispatchProgress`'s own walk. */

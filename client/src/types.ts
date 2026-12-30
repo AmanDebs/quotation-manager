@@ -1837,6 +1837,13 @@ export interface Invoice {
   po_ref?: string;
   /** The linked proforma's own buyer PO — the derived answer `po_ref` departs from. */
   pi_po_number?: string | null;
+  /**
+   * The Certificates of Analysis covering the goods this invoice bills
+   * (2026-12-30). **Absent, not empty**, for a caller without `qc`, so the
+   * page draws no button at all rather than one that could only answer 404 —
+   * the rule `despatches` beside it follows for its own cell.
+   */
+  coas?: { batch_id: number; coa_no: string; coa_date: string; source: 'shipped' | 'billed' }[];
   /** Typed due date; blank means the shipment's ETA stands in (the tracker's rule). */
   due_date?: string;
   remarks: string; tax_type: TaxType; status: string;

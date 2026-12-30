@@ -5,7 +5,7 @@ import { db } from '../src/db/connection.js';
 import {
   batchesFor, batchById, checkEditError, coaBlockError, coaEditError, coaReissueError,
   despatchBatchError, lotsUnderCoa, renameError,
-  cleanCoaExtra, coaExtraError, parseCoaExtra, MAX_COA_EXTRA,
+  cleanCoaExtra, coaExtraError, parseCoaExtra, MAX_COA_EXTRA, coasForInvoice,
 } from '../src/services/batch.js';
 import { certifiedSql } from '../src/services/qc.js';
 import { makeCustomer, makeInvoice } from './helpers/factory.js';
@@ -617,5 +617,203 @@ describe('the extra details on a certificate', () => {
   test('the parse is idempotent, so a parsed row can be asked again', () => {
     const rows = parseCoaExtra(cleanCoaExtra([{ label: 'PO', value: 'A' }]));
     assert.deepEqual(parseCoaExtra(rows), rows);
+  });
+});
+
+/*
+ * **The certificates an invoice can reach** (2026-12-30, the client: *"Add a
+ * COA button on top right corner"*). Two readings, most specific first — the
+ * lots that went out under this invoice, else the lots made for the lines it
+ * bills — and most of these are about what must **not** be offered: a draft, a
+ * cancelled job's lots, and a line this invoice does not bill.
+ */
+describe('the certificates covering an invoice', () => {
+  let n = 0;
+  const next = () => (n += 1);
+
+  /** A certified lot on `woId`, under `coaNo` unless one is given. */
+  function certify(woId: number, coaNo: string, date = '2026-12-10', status = ''): number {
+    const id = batch(woId);
+    db.prepare('UPDATE batches SET coa_no = ?, coa_date = ?, coa_status = ? WHERE id = ?')
+      .run(coaNo, date, status, id);
+    return id;
+  }
+
+  /** An invoice on that order, billing `[orderLine, …]`, charges where asked. */
+  function invoiceOn(
+    orderId: number | null, customerId: number,
+    lines: { line?: number; charge?: boolean }[],
+    opts: { piId?: number } = {},
+  ): number {
+    const id = makeInvoice({
+      customerId, currency: 'INR', total: 0,
+      orderId: opts.piId ? null : orderId, piId: opts.piId ?? null,
+    });
+    lines.forEach((l, i) =>
+      db.prepare(
+        `INSERT INTO invoice_items (invoice_id, description, qty, unit, unit_price, amount, order_line, is_charge, sort_order)
+         VALUES (?, ?, 1, 'unit', 1, 1, ?, ?, ?)`
+      ).run(id, l.charge ? 'Freight' : `Line ${l.line ?? i}`, l.line ?? null, l.charge ? 1 : 0, i));
+    return id;
+  }
+
+  const custOf = (orderId: number) => Number((db.prepare(
+    'SELECT customer_id AS c FROM orders WHERE id = ?'
+  ).get(orderId) as { c: number }).c);
+
+  /** A trip on that order billed under the invoice, carrying `batchIds`. */
+  function trip(orderId: number, invoiceId: number, batchIds: number[]): number {
+    const id = Number((db.prepare(
+      `INSERT INTO despatches (challan_no, date, order_id, invoice_id)
+       VALUES (?, '2026-12-12', ?, ?) RETURNING id`
+    ).get(`DC/C-${next()}`, orderId, invoiceId) as { id: number }).id);
+    for (const b of batchIds) {
+      db.prepare('INSERT INTO despatch_batches (despatch_id, batch_id) VALUES (?, ?)').run(id, b);
+    }
+    return id;
+  }
+
+  test('nothing certified anywhere is no certificate', () => {
+    const j = job();
+    batch(j.woId);
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test('a certified lot on a line the invoice bills is found', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/101');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    const out = coasForInvoice(inv);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].coa_no, 'COA/26-27/101');
+    assert.equal(out[0].coa_date, '2026-12-10');
+    assert.equal(out[0].source, 'billed');
+  });
+
+  /*
+   * The whole reason this is per certificate rather than per lot: a number is
+   * written to every lot of a group in one act and the PDF gathers the group
+   * from any one of them, so a run of ten is one document and one button.
+   */
+  test('several lots under one number are one entry', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/102');
+    certify(j.woId, 'COA/26-27/102');
+    certify(j.woId, 'COA/26-27/102');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    const out = coasForInvoice(inv);
+    assert.equal(out.length, 1, 'one certificate, not one per lot');
+    assert.equal(out[0].coa_no, 'COA/26-27/102');
+  });
+
+  test('two certificates on one line are two entries, oldest first', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/104', '2026-12-20');
+    certify(j.woId, 'COA/26-27/103', '2026-12-05');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv).map((c) => c.coa_no), ['COA/26-27/103', 'COA/26-27/104']);
+  });
+
+  /* A draft certifies nothing — the rule the QC gate and the lorry apply. */
+  test('a draft certificate is not offered', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/105', '2026-12-10', 'draft');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  test('a cancelled job made nothing anybody can certify', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/106');
+    db.prepare("UPDATE work_orders SET status = 'cancelled' WHERE id = ?").run(j.woId);
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  /*
+   * A part invoice bills some of an order's lines, so a certificate on a line
+   * it does not bill belongs to the other invoice.
+   */
+  test('a line this invoice does not bill is not offered', () => {
+    const j = job();
+    const second = Number((db.prepare(
+      `INSERT INTO work_orders (number, order_id, order_line, product_id, qty_planned, status)
+       VALUES (?, ?, 1, ?, 100000, 'released') RETURNING id`
+    ).get(`WO/C-${next()}`, j.orderId, j.productId) as { id: number }).id);
+    certify(j.woId, 'COA/26-27/107');
+    certify(second, 'COA/26-27/108');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 1 }]);
+    assert.deepEqual(coasForInvoice(inv).map((c) => c.coa_no), ['COA/26-27/108']);
+  });
+
+  /* Positions count charge lines, the chain's index rule. */
+  test('an invoice opening with freight bills its first goods line at 1', () => {
+    const j = job();
+    const second = Number((db.prepare(
+      `INSERT INTO work_orders (number, order_id, order_line, product_id, qty_planned, status)
+       VALUES (?, ?, 1, ?, 100000, 'released') RETURNING id`
+    ).get(`WO/C-${next()}`, j.orderId, j.productId) as { id: number }).id);
+    certify(j.woId, 'COA/26-27/109');
+    certify(second, 'COA/26-27/110');
+    // No line stated, so each is read at its own position: freight at 0, goods at 1.
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ charge: true }, {}]);
+    assert.deepEqual(coasForInvoice(inv).map((c) => c.coa_no), ['COA/26-27/110']);
+  });
+
+  test('an invoice reaching its order through the proforma finds them', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/111');
+    const cust = custOf(j.orderId);
+    const pi = Number((db.prepare(
+      `INSERT INTO proforma_invoices (number, date, customer_id, company_id, currency, order_id, grand_total)
+       VALUES (?, '2026-12-01', ?, 1, 'INR', ?, 0) RETURNING id`
+    ).get(`PI/C-${next()}`, cust, j.orderId) as { id: number }).id);
+    const inv = invoiceOn(null, cust, [{ line: 0 }], { piId: pi });
+    assert.deepEqual(coasForInvoice(inv).map((c) => c.coa_no), ['COA/26-27/111']);
+  });
+
+  test('an invoice with no order behind it reaches nothing', () => {
+    const inv = invoiceOn(null, makeCustomer(), [{ line: 0 }]);
+    assert.deepEqual(coasForInvoice(inv), []);
+  });
+
+  /*
+   * The more specific reading: where a trip names its lots, those are what
+   * physically went under this invoice and nothing is more exact than that.
+   */
+  test('lots named on the trips billed under it win over the lines it bills', () => {
+    const j = job();
+    const shipped = certify(j.woId, 'COA/26-27/112');
+    certify(j.woId, 'COA/26-27/113');   // made for the same line, never loaded
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    assert.equal(coasForInvoice(inv).length, 2, 'both reachable before a trip names one');
+    trip(j.orderId, inv, [shipped]);
+    const out = coasForInvoice(inv);
+    assert.deepEqual(out.map((c) => c.coa_no), ['COA/26-27/112']);
+    assert.equal(out[0].source, 'shipped');
+  });
+
+  /*
+   * Naming lots on a trip is optional and nothing prefills it, so a trip that
+   * names none must fall through rather than answer nothing.
+   */
+  test('a trip naming no lots falls back to the lines the invoice bills', () => {
+    const j = job();
+    certify(j.woId, 'COA/26-27/114');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    trip(j.orderId, inv, []);
+    const out = coasForInvoice(inv);
+    assert.deepEqual(out.map((c) => c.coa_no), ['COA/26-27/114']);
+    assert.equal(out[0].source, 'billed');
+  });
+
+  test('and a trip naming only a drafted lot falls through too', () => {
+    const j = job();
+    const drafted = certify(j.woId, 'COA/26-27/115', '2026-12-10', 'draft');
+    certify(j.woId, 'COA/26-27/116');
+    const inv = invoiceOn(j.orderId, custOf(j.orderId), [{ line: 0 }]);
+    trip(j.orderId, inv, [drafted]);
+    assert.deepEqual(coasForInvoice(inv).map((c) => c.coa_no), ['COA/26-27/116']);
   });
 });

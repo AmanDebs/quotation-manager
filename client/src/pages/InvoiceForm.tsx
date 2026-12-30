@@ -644,6 +644,38 @@ export default function InvoiceFormPage() {
                   ))
                 )}
                 <PdfLink href={`/api/pdf/invoice-with-packing/${id}`} guard={pdf} blocked={pdfBlocked}><Button>📄+📦 Both</Button></PdfLink>
+                {/* The certificate that clears the goods this invoice bills
+                    (2026-12-30). Drawn **only when the server sent the key** —
+                    absent means the caller holds no `qc`, so there is no
+                    button rather than one that answers 404 — and one per
+                    certificate, the packing list's own shape: a number covers
+                    a whole group of lots and prints as one document, so ten
+                    lots under one number are one button. Disabled with the
+                    reason where nothing is certified yet, which is a state
+                    that clears rather than an absence. */}
+                {existing!.coas !== undefined && (
+                  existing!.coas.length === 0 ? (
+                    <span title="No Certificate of Analysis has been issued for the goods on this invoice yet.">
+                      <Button variant="secondary" disabled>🔬 COA</Button>
+                    </span>
+                  ) : (
+                    existing!.coas.map((c) => (
+                      <PdfLink
+                        key={c.batch_id}
+                        href={`/api/pdf/coa/${c.batch_id}`}
+                        guard={pdf}
+                        title={`${c.coa_no}${c.coa_date ? ` · ${fmtDate(c.coa_date)}` : ''} — ${
+                          c.source === 'shipped'
+                            ? 'the lots that went out under this invoice'
+                            : 'the lots made for the lines this invoice bills'}`}
+                      >
+                        <Button variant="secondary">
+                          🔬 {existing!.coas!.length > 1 ? c.coa_no : 'COA'}
+                        </Button>
+                      </PdfLink>
+                    ))
+                  )
+                )}
                 <FollowupButton docType="invoice" docId={Number(id)} customerId={existing!.customer_id} />
                 {/* The ↩ Credit Note button went with the sidebar entry on
                     2026-09-20 ("Remove credit note"); a note already on file
