@@ -121,7 +121,11 @@ export default function ScheduledOrders({ orders }: { orders: ScheduledOrder[] }
                         onOpen={() => { setError(''); setEditing(o.order_id); }}
                         onClose={() => setEditing(null)}
                         onChange={(v) => { if (v !== o.planned) save.mutate({ id: o.order_id, date: v }); }}
-                        title={SOURCE[o.date_source]}
+                        // One column on a card built for changing dates, so
+                        // the value says it can be changed rather than waiting
+                        // to be hovered over.
+                        look="control"
+                        title={`${SOURCE[o.date_source]}. Click to change it.`}
                       />
                     )}
                     {/* Whose date this is, so overriding the floor is never

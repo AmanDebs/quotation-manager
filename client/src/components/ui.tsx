@@ -1124,7 +1124,7 @@ export const DATE_INPUT = 'w-[6.5rem] px-2 tabular-nums [font-size:inherit] [&::
  * Escape puts an untouched cell back. Everything returns to text when the page
  * is saved and the pending edits are cleared.
  */
-export function DateCell({ value, editable, pending, open, onOpen, onClose, onChange, onStep, title, blank }: {
+export function DateCell({ value, editable, pending, open, onOpen, onClose, onChange, onStep, title, blank, look = 'plain' }: {
   value: string;
   editable: boolean;
   pending: boolean;
@@ -1143,6 +1143,17 @@ export function DateCell({ value, editable, pending, open, onOpen, onClose, onCh
    * can be filled in and as a plain dash where it cannot.
    */
   blank?: ReactNode;
+  /**
+   * How the resting cell reads. `plain` (the default) is a bare value that
+   * answers the pointer — right on a grid of dates, where a page of visible
+   * controls is the noise the quiet cell was built to remove. `control` marks
+   * it as something to change, which is right where the dates are **one
+   * column on a card whose whole purpose is changing them**: there is nothing
+   * else on such a row to suggest it, and a value that only reveals itself on
+   * hover is one nobody finds (2026-12-30, the client, on the card that had
+   * just been built for exactly that: *"How do I update the dates"*).
+   */
+  look?: 'plain' | 'control';
 }) {
   if (editable && open) {
     return (
@@ -1184,7 +1195,9 @@ export function DateCell({ value, editable, pending, open, onOpen, onClose, onCh
       type="button"
       onClick={onOpen}
       title={title}
-      className={`${DATE_BOX} rounded text-left transition-colors hover:bg-brand-50 hover:text-brand-700 focus:bg-brand-50 focus:outline-none ${pending ? 'font-medium text-brand-700' : ''}`}
+      className={`${DATE_BOX} rounded text-left transition-colors hover:bg-brand-50 hover:text-brand-700 focus:bg-brand-50 focus:outline-none ${
+        look === 'control' && !pending ? 'text-brand-700 underline decoration-dotted decoration-brand-300 underline-offset-4' : ''
+      } ${pending ? 'font-medium text-brand-700' : ''}`}
     >
       {value ? fmtDate(value) : blank ?? <span className="text-slate-300">—</span>}
     </button>
