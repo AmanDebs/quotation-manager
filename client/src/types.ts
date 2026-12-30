@@ -1822,6 +1822,15 @@ export interface Invoice {
   notify_party_2: string; method_of_despatch: string; lot_no: string; prepared_by: string;
   /** This consignment's own LUT/ARN; falls back to the company default. */
   arn_ref?: string;
+  /**
+   * What the buyer ordered against, typed on this document (2026-12-30). Both
+   * optional; blank, each falls back to the linked proforma, which is what
+   * the invoice printed before them.
+   */
+  pi_ref?: string;
+  po_ref?: string;
+  /** The linked proforma's own buyer PO — the derived answer `po_ref` departs from. */
+  pi_po_number?: string | null;
   /** Typed due date; blank means the shipment's ETA stands in (the tracker's rule). */
   due_date?: string;
   remarks: string; tax_type: TaxType; status: string;

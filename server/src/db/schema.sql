@@ -626,6 +626,17 @@ CREATE TABLE IF NOT EXISTS commercial_invoices (
   method_of_despatch TEXT NOT NULL DEFAULT '',
   lot_no TEXT NOT NULL DEFAULT '',
   prepared_by TEXT NOT NULL DEFAULT '',
+  -- What the buyer ordered against, as it prints on this document. Both are
+  -- optional and both are *typed*, which is what makes them different from
+  -- `pi_id` directly above: that is the link, and these are references the
+  -- desk states where the chain cannot answer -- a proforma raised before
+  -- this app, an order placed against paper, the imported backlog. Blank,
+  -- each falls back to the linked proforma exactly as the document always
+  -- printed, so nothing already raised changes. See `piReference` in
+  -- `services/pdf.ts`, which owns the first of the two for both documents
+  -- that print it.
+  pi_ref TEXT NOT NULL DEFAULT '',
+  po_ref TEXT NOT NULL DEFAULT '',
   -- The LUT/ARN this shipment was cleared under. Per invoice, not per company:
   -- a fresh reference is obtained for each export consignment.
   arn_ref TEXT NOT NULL DEFAULT '',

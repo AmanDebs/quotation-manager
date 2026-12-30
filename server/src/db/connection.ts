@@ -420,6 +420,15 @@ addColumnIfMissing('settings', 'arn_ref', "TEXT NOT NULL DEFAULT ''");
 // export consignment, so it is not a property of the company. The company's
 // value stays as the default an invoice starts from.
 addColumnIfMissing('commercial_invoices', 'arn_ref', "TEXT NOT NULL DEFAULT ''");
+/*
+ * The proforma and the buyer's purchase order, as references typed on the
+ * invoice (2026-12-30). Blank on every row the moment they appear, and blank
+ * is what the document printed before them -- each falls back to the linked
+ * proforma -- so nothing already raised moves. No index: they are read with
+ * the invoice's own row.
+ */
+addColumnIfMissing('commercial_invoices', 'pi_ref', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('commercial_invoices', 'po_ref', "TEXT NOT NULL DEFAULT ''");
 // The invoice tracker's due date (2026-09-14); blank falls back to the ETA.
 addColumnIfMissing('commercial_invoices', 'due_date', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('settings', 'theme_color', "TEXT NOT NULL DEFAULT '#8b1a1a'");

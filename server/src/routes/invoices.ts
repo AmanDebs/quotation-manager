@@ -63,6 +63,11 @@ export const invoicesRouter = Router();
 
 const listSql = `
   SELECT i.*, c.name AS customer_name, c.country AS customer_country, p.number AS pi_number,
+         -- The buyer's PO as the linked proforma states it, so the form can
+         -- show what will print while its own box stays empty. Deliberately
+         -- not folded in with i.po_ref: the two are the typed answer and the
+         -- derived one, and a placeholder has to be the derived one.
+         p.po_number AS pi_po_number,
          co.company_name AS company_name,
          u.name AS created_by_name, a.name AS approved_by_name
   FROM commercial_invoices i
@@ -478,6 +483,7 @@ const headerFields = [
   'shipping_details', 'bank_account', 'inco_terms', 'payment_terms',
   'is_export', 'country_of_origin', 'port_of_loading', 'port_of_discharge', 'final_destination',
   'notify_party_2', 'method_of_despatch', 'lot_no', 'prepared_by', 'arn_ref',
+  'pi_ref', 'po_ref',
   'remarks', 'tax_type',
 ] as const;
 
@@ -511,6 +517,11 @@ function headerValues(body: Record<string, unknown>, existing?: Record<string, u
     lot_no: String(v('lot_no')),
     prepared_by: String(v('prepared_by')),
     arn_ref: String(v('arn_ref')),
+    // Typed references, both optional; blank falls back to the linked
+    // proforma where the document prints them. See `piReference` in
+    // `services/pdf.ts`.
+    pi_ref: String(v('pi_ref')),
+    po_ref: String(v('po_ref')),
     remarks: String(v('remarks')),
     tax_type: String(v('tax_type', 'none')) as 'none' | 'cgst_sgst' | 'igst',
   };

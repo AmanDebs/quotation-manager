@@ -61,6 +61,13 @@ interface Draft {
   notify_party_2: string;
   method_of_despatch: string;
   lot_no: string;
+  /**
+   * What the buyer ordered against, as this document states it. Both
+   * optional; blank, each falls back to the linked proforma, which is what
+   * the invoice always printed.
+   */
+  pi_ref: string;
+  po_ref: string;
   /** This consignment's own LUT/ARN. Export invoices only. */
   arn_ref: string;
   prepared_by: string;
@@ -125,7 +132,7 @@ const emptyDraft = (): Draft => ({
   customer_id: '', pi_id: null, date: today(), currency: 'INR', consignee: '', ship_to_name: '', ship_to_gstin: '', notify_party: '',
   freight: 0, insurance: 0, discount_pct: 0, discount_flat: 0, shipping_details: '', bank_account: '', inco_terms: '', payment_terms: '',
   is_export: 0, country_of_origin: '', port_of_loading: '', port_of_discharge: '', final_destination: '',
-  notify_party_2: '', method_of_despatch: '', lot_no: '', arn_ref: '', prepared_by: '',
+  notify_party_2: '', method_of_despatch: '', lot_no: '', pi_ref: '', po_ref: '', arn_ref: '', prepared_by: '',
   remarks: '', tax_type: 'igst', column_config: newColumnConfig(), items: [],
   packing_lists: [emptyPackingList(today())],
 });
@@ -322,7 +329,7 @@ export default function InvoiceFormPage() {
     if (existing) {
       const {
         id: _id, status: _s, discount_amount: _da, subtotal: _st, tax_total: _tt, grand_total: _gt,
-        customer_name: _cn, pi_number: _pn, variance: _v, payments: _p, amount_received: _ar, balance_due: _bd, advance_applied: _av,
+        customer_name: _cn, pi_number: _pn, pi_po_number: _pp, variance: _v, payments: _p, amount_received: _ar, balance_due: _bd, advance_applied: _av,
         approval_status: _as, approved_at: _aa, approval_note: _an, approved_by_name: _ab, created_by_name: _cb,
         packing_lists: _pk,
         ...rest
@@ -772,6 +779,28 @@ export default function InvoiceFormPage() {
               </Select>
             </Field>
             <Field label="Lot No. *"><Input value={draft.lot_no} onChange={(e) => set({ lot_no: e.target.value })} placeholder="e.g. 90/2025" /></Field>
+            {/* Both optional, and both print in the document's *Buyer's Order
+                No. and Date* cell. Blank, each falls back to the linked
+                proforma — which is what that cell has always printed — so the
+                box shows the derived answer as its **placeholder**: what will
+                print, while staying empty, so *typed* stays a different fact
+                from *fell back*. They are here for the invoice the chain
+                cannot answer for: no proforma on file, or one raised before
+                this app. */}
+            <Field label="Proforma Reference">
+              <Input
+                value={draft.pi_ref}
+                onChange={(e) => set({ pi_ref: e.target.value })}
+                placeholder={existing?.pi_number || 'e.g. AGLO/PI/26-27/088'}
+              />
+            </Field>
+            <Field label="Buyer's PO Number">
+              <Input
+                value={draft.po_ref}
+                onChange={(e) => set({ po_ref: e.target.value })}
+                placeholder={existing?.pi_po_number || 'e.g. PO-8842'}
+              />
+            </Field>
             {/* Per consignment, not per company: a fresh LUT/ARN is obtained for
                 each export shipment. Left blank, the company default in Settings
                 prints instead, so nothing already raised changes. */}
@@ -967,7 +996,14 @@ export default function InvoiceFormPage() {
                 desk wants other words in it (2026-09-20). */}
             <Field label="Invoice Reference (printed)" className="sm:col-span-2">
               <Textarea rows={2} value={packing.invoice_reference} onChange={(e) => setPacking({ invoice_reference: e.target.value })}
-                placeholder={existing ? `${existing.number} DATED ${fmtDate(existing.date)}${existing.pi_number ? `\nP.I. NO: ${existing.pi_number} DATED …` : ''}` : "Blank = this invoice's number and date, with the P.I. under it"} />
+                placeholder={existing
+                  // The P.I. clause the server would derive: the typed
+                  // reference above where there is one, else the linked
+                  // proforma — `piReference` in `services/pdf.ts`.
+                  ? `${existing.number} DATED ${fmtDate(existing.date)}${draft.pi_ref.trim()
+                    ? `\nP.I. NO: ${draft.pi_ref.trim()}`
+                    : existing.pi_number ? `\nP.I. NO: ${existing.pi_number} DATED …` : ''}`
+                  : "Blank = this invoice's number and date, with the P.I. under it"} />
               <div className="mt-0.5 text-[11px] leading-4 text-slate-400">Blank prints this invoice's number and date, with the P.I. under it.</div>
             </Field>
           </div>

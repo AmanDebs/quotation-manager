@@ -346,6 +346,47 @@ function shipToBlock(d: Row): string {
   ].filter(Boolean).join('\n');
 }
 
+/**
+ * The proforma an invoice is against, as that line prints: `P.I. NO: …`, or
+ * `''` where the record names none.
+ *
+ * Asked for 2026-12-30 (*"Add a optional field to add reference proforma
+ * number and purchase order number"*). The facts were already on the page and
+ * came from the linked proforma alone, so an invoice carrying no `pi_id` —
+ * the imported backlog, an order placed against paper — printed an em-dash
+ * with nowhere to type the number in.
+ *
+ * **Typed beats derived**, the rule `coa_buyer_order` and the packing list's
+ * own `invoice_reference` already follow, and **blank is what the document
+ * always printed**, which is what makes this safe over a live book: every
+ * invoice on file reads exactly as it read before the column existed.
+ *
+ * **A typed reference carries no date clause.** The derived one prints
+ * `DATED …` from the proforma it names; a date taken from a *different*
+ * document would describe the wrong one, and the box is free text, so a desk
+ * wanting the date types it into the reference.
+ *
+ * Shared because two documents print this line — the invoice and the packing
+ * list's *Invoice Reference* cell — and `invoice-with-packing` emits both in
+ * one file, so a second reading is how one file comes to name two proformas.
+ */
+export function piReference(inv: Row | undefined, pi: Row | undefined): string {
+  const typed = String(inv?.pi_ref ?? '').trim();
+  if (typed) return `P.I. NO: ${typed}`;
+  return pi ? `P.I. NO: ${pi.number} DATED ${fmtDate(pi.date)}` : '';
+}
+
+/**
+ * The buyer's own purchase order, as it prints. Typed, else the linked
+ * proforma's — the half of `piReference`'s rule that only the invoice draws.
+ */
+export function buyerPoReference(inv: Row, pi: Row | undefined): string {
+  const typed = String(inv.po_ref ?? '').trim();
+  if (typed) return `BUYER PO: ${typed}`;
+  if (!pi?.po_number) return '';
+  return `BUYER PO: ${pi.po_number}${pi.po_date ? ` DATED ${fmtDate(pi.po_date)}` : ''}`;
+}
+
 /** Aglo-style page header: logo left, company block right in theme color. */
 /**
  * Which registration numbers belong on which document.
@@ -2034,7 +2075,7 @@ export function buildInvoicePdf(id: number): TDocumentDefinitions {
     lv('Invoice No.  /  Date', `${inv.number}   ${fmtDate(inv.date)}`),
     { text: ' ', fontSize: 3 },
     lv("Buyer's Order No. and Date",
-      pi ? `P.I. NO: ${pi.number} DATED ${fmtDate(pi.date)}${pi.po_number ? `\nBUYER PO: ${pi.po_number}${pi.po_date ? ` DATED ${fmtDate(pi.po_date)}` : ''}` : ''}` : '—'),
+      [piReference(inv, pi), buyerPoReference(inv, pi)].filter(Boolean).join('\n') || '—'),
     { text: ' ', fontSize: 3 },
     lv('Other Reference(s)', [inv.lot_no && `Lot No. ${inv.lot_no}`, inv.shipping_details].filter(Boolean).join('\n') || '—'),
   ];
@@ -2397,7 +2438,7 @@ export function buildPackingListPdf(id: number): TDocumentDefinitions {
     // client: "Add a option to edit invoice reference"); derived from the
     // invoice and its proforma otherwise, as it always was.
     lv('Invoice Reference', String(pl.invoice_reference || '').trim()
-      || (inv ? `${inv.number} DATED ${fmtDate(inv.date)}${pi ? `\nP.I. NO: ${pi.number} DATED ${fmtDate(pi.date)}` : ''}` : '—')),
+      || (inv ? [`${inv.number} DATED ${fmtDate(inv.date)}`, piReference(inv, pi)].filter(Boolean).join('\n') : '—')),
     { text: ' ', fontSize: 3 },
     lv('Other Reference(s)', pl.lot_no ? `Lot No. ${pl.lot_no}` : '—'),
     // One list, one container (2026-09-20); a list raised before this, or a

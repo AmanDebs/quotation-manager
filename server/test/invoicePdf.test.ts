@@ -769,3 +769,136 @@ describe('the delivery basis on the commercial invoice', () => {
     assert.ok(parts.includes('Incoterms® 2020: CIF NACALA'));
   });
 });
+
+/*
+ * The proforma and the buyer's PO, typed where the chain cannot answer
+ * (2026-12-30). Most of these are about what must **not** move: that cell has
+ * printed the linked proforma since the document was written, and every
+ * invoice on file states neither reference, so blank has to read exactly as
+ * it read before the columns existed.
+ */
+describe('an invoice states which proforma and PO it is against', () => {
+  /** The value of the boxed grid's `lv(label, value)` cell, or undefined. */
+  function gridCell(doc: unknown, label: string): string | undefined {
+    let found: string | undefined;
+    const walk = (n: any) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      const st = n.stack;
+      if (Array.isArray(st) && st.length === 2
+        && typeof st[0]?.text === 'string' && st[0].text === label.toUpperCase()
+        && typeof st[1]?.text === 'string') found = st[1].text;
+      Object.values(n).forEach(walk);
+    };
+    walk(doc);
+    return found;
+  }
+
+  /** An invoice with a proforma behind it, that proforma carrying a buyer PO. */
+  function linked(o: { piRef?: string; poRef?: string; piPo?: boolean } = {}) {
+    const pi = makeProforma({ customerId: cust, currency: 'USD', total: 100, date: '2026-11-02' });
+    if (o.piPo !== false) {
+      db.prepare("UPDATE proforma_invoices SET po_number = 'PO-8842', po_date = '2026-10-30' WHERE id = ?").run(pi);
+    }
+    const inv = makeInvoice({ customerId: cust, currency: 'USD', total: 100, piId: pi });
+    db.prepare('UPDATE commercial_invoices SET is_export = 1, pi_ref = ?, po_ref = ? WHERE id = ?')
+      .run(o.piRef ?? '', o.poRef ?? '', inv);
+    addItem(inv, { description: 'Preform A', qty: 100, unit: 'per 1000', unit_price: 1, amount: 100, total_pcs: 100000 });
+    const piNumber = String((db.prepare('SELECT number FROM proforma_invoices WHERE id = ?').get(pi) as any).number);
+    return { inv, pi, piNumber };
+  }
+
+  const buyerCell = (inv: number) => gridCell(buildInvoicePdf(inv), "Buyer's Order No. and Date");
+
+  test('stating neither prints what the document always printed', () => {
+    const { inv, piNumber } = linked();
+    assert.equal(buyerCell(inv), `P.I. NO: ${piNumber} DATED 02-11-2026\nBUYER PO: PO-8842 DATED 30-10-2026`);
+  });
+
+  test('a proforma with no buyer PO prints the P.I. line alone', () => {
+    const { inv, piNumber } = linked({ piPo: false });
+    assert.equal(buyerCell(inv), `P.I. NO: ${piNumber} DATED 02-11-2026`);
+  });
+
+  /*
+   * The gap this was asked for: no `pi_id`, so the cell had nothing to say and
+   * no box anywhere to say it in. That is the imported backlog and any invoice
+   * raised outside the chain.
+   */
+  test('an invoice with no proforma behind it still prints an em-dash', () => {
+    const inv = makeInvoice({ customerId: cust, currency: 'USD', total: 100 });
+    addItem(inv, { description: 'Preform A', qty: 100, unit: 'per 1000', unit_price: 1, amount: 100, total_pcs: 100000 });
+    assert.equal(buyerCell(inv), '—');
+  });
+
+  test('and typing the two references is how it says so', () => {
+    const inv = makeInvoice({ customerId: cust, currency: 'USD', total: 100 });
+    db.prepare("UPDATE commercial_invoices SET pi_ref = 'AGLO/PI/25-26/150', po_ref = 'TOFY/PO/441' WHERE id = ?").run(inv);
+    addItem(inv, { description: 'Preform A', qty: 100, unit: 'per 1000', unit_price: 1, amount: 100, total_pcs: 100000 });
+    assert.equal(buyerCell(inv), 'P.I. NO: AGLO/PI/25-26/150\nBUYER PO: TOFY/PO/441');
+  });
+
+  test('a typed reference beats the linked proforma', () => {
+    const { inv, piNumber } = linked({ piRef: 'AGLO/PI/25-26/150', poRef: 'TOFY/PO/441' });
+    const cell = buyerCell(inv) ?? '';
+    assert.equal(cell, 'P.I. NO: AGLO/PI/25-26/150\nBUYER PO: TOFY/PO/441');
+    assert.ok(!cell.includes(piNumber), 'the linked proforma is still named beside the typed reference');
+    assert.ok(!cell.includes('PO-8842'));
+  });
+
+  /*
+   * Each falls back on its own: typing one must not take the other's derived
+   * answer off the page.
+   */
+  test('one typed and one blank leaves the other deriving', () => {
+    const { inv, piNumber } = linked({ poRef: 'TOFY/PO/441' });
+    assert.equal(buyerCell(inv), `P.I. NO: ${piNumber} DATED 02-11-2026\nBUYER PO: TOFY/PO/441`);
+    const b = linked({ piRef: 'AGLO/PI/25-26/150' });
+    assert.equal(buyerCell(b.inv), 'P.I. NO: AGLO/PI/25-26/150\nBUYER PO: PO-8842 DATED 30-10-2026');
+  });
+
+  /*
+   * No date clause on a typed reference: the derived date belongs to the
+   * document the link names, and printing it beside a reference somebody typed
+   * would date the wrong one. The box is free text, so a desk wanting the date
+   * types it into the reference.
+   */
+  test('a typed reference carries no DATED clause of its own', () => {
+    const { inv } = linked({ piRef: 'AGLO/PI/25-26/150', poRef: 'TOFY/PO/441' });
+    assert.ok(!(buyerCell(inv) ?? '').includes('DATED'));
+  });
+
+  test('whitespace is not a reference', () => {
+    const { inv, piNumber } = linked({ piRef: '   ', poRef: '  ' });
+    assert.equal(buyerCell(inv), `P.I. NO: ${piNumber} DATED 02-11-2026\nBUYER PO: PO-8842 DATED 30-10-2026`);
+  });
+
+  /*
+   * `invoice-with-packing` puts both documents in one file, so the packing
+   * list's own P.I. clause has to read the same rule — or one file would name
+   * two different proformas on two pages.
+   */
+  test('the packing list names the same proforma the invoice does', () => {
+    const { inv } = linked({ piRef: 'AGLO/PI/25-26/150' });
+    const pl = Number((db.prepare(
+      `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id)
+       VALUES (?, '2026-12-30', ?, ?, 1) RETURNING id`
+    ).get(`PL/26-27/9${inv}`, inv, cust) as { id: number }).id);
+    db.prepare(`INSERT INTO packing_list_items (packing_list_id, description, qty, unit, packages, sort_order)
+                VALUES (?, 'Preform A', 100, 'per 1000', '10 CTN', 0)`).run(pl);
+    const cell = gridCell(buildPackingListPdf(pl), 'Invoice Reference') ?? '';
+    assert.ok(cell.includes('P.I. NO: AGLO/PI/25-26/150'), cell);
+  });
+
+  test('and a list whose invoice states none derives it as it always did', () => {
+    const { inv, piNumber } = linked();
+    const pl = Number((db.prepare(
+      `INSERT INTO packing_lists (number, date, invoice_id, customer_id, company_id)
+       VALUES (?, '2026-12-30', ?, ?, 1) RETURNING id`
+    ).get(`PL/26-27/7${inv}`, inv, cust) as { id: number }).id);
+    db.prepare(`INSERT INTO packing_list_items (packing_list_id, description, qty, unit, packages, sort_order)
+                VALUES (?, 'Preform A', 100, 'per 1000', '10 CTN', 0)`).run(pl);
+    const cell = gridCell(buildPackingListPdf(pl), 'Invoice Reference') ?? '';
+    assert.ok(cell.includes(`P.I. NO: ${piNumber} DATED 02-11-2026`), cell);
+  });
+});
