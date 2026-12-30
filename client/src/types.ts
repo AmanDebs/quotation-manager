@@ -2234,6 +2234,8 @@ export interface PricePoint {
   country: string;
   /** Which of the two answered, so one is never read as the other. */
   country_from: 'destination' | 'customer' | '';
+  /** The delivery basis the rate was quoted on; blank where none is stated. */
+  inco_terms: string;
   qty: number | null;
   pieces: number | null;
   unit: string;

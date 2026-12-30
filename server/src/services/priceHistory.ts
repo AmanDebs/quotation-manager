@@ -68,6 +68,14 @@ export interface PricePoint {
   country: string;
   /** Which fact answered: the document's destination, or the buyer's country. */
   country_from: 'destination' | 'customer' | '';
+  /**
+   * The delivery basis the rate was quoted on — the document's own
+   * `inco_terms`. Part of the price rather than decoration: $10/1000 FOB and
+   * $10/1000 CIF are different offers, so a history without it can compare
+   * two things that are not comparable. Blank where the document states none,
+   * which is the ordinary case on a domestic sale.
+   */
+  inco_terms: string;
   /** The billing quantity, in the line's own basis. */
   qty: number | null;
   /** Pieces, where the basis gives any — `piecesOrdered`'s rule. */
@@ -137,7 +145,7 @@ interface Row {
   doc: BookDoc; doc_id: number; number: string; date: string;
   customer_id: number; customer_name: string; status: string; live: number;
   customer_country: string; destination: string;
-  currency: string; color: string; unit: string;
+  currency: string; inco_terms: string; color: string; unit: string;
   qty: number | null; total_pcs: number | null;
   unit_price: number; amount: number;
 }
@@ -162,6 +170,7 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
            ${alias}.customer_id AS customer_id, COALESCE(c.name, '') AS customer_name,
            COALESCE(c.country, '') AS customer_country, ${destSql(doc, alias)} AS destination,
            ${status} AS status, ${live} AS live, ${alias}.currency AS currency,
+           COALESCE(${alias}.inco_terms, '') AS inco_terms,
            COALESCE(it.color, '') AS color, COALESCE(it.unit, '') AS unit,
            it.qty AS qty, it.total_pcs AS total_pcs,
            COALESCE(it.unit_price, 0) AS unit_price, COALESCE(it.amount, 0) AS amount`;
@@ -280,6 +289,7 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
       status: String(r.status ?? ''),
       live: Number(r.live) === 1,
       currency: String(r.currency ?? ''),
+      inco_terms: String(r.inco_terms ?? ''),
       color: String(r.color ?? ''),
       qty: r.qty == null ? null : Number(r.qty),
       pieces: piecesOf(r),

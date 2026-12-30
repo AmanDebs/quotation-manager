@@ -431,6 +431,9 @@ reportsRouter.get('/price-history/export', (req: AuthedRequest, res) => {
     // Where that came from, so a row placed by the buyer's registered country
     // is not read as a shipping destination — the sales book's own column.
     { header: 'Placed by', value: (r) => String(r.country_from ?? '') },
+    // The basis the rate was quoted on — beside the destination, since the
+    // two read together, and before the rate it qualifies.
+    { header: 'INCO Terms', value: (r) => String(r.inco_terms ?? '') },
     { header: 'Product', value: (r) => String(r.product ?? '') },
     { header: 'Colour', value: (r) => String(r.color ?? '') },
     { header: 'Qty', value: (r) => (r.qty == null ? '' : Number(r.qty)), type: 'number' },

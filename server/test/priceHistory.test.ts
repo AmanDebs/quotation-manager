@@ -284,6 +284,57 @@ describe('the price history of a product', () => {
  * applied to the first part of a three-part union leaves the other two whole,
  * and *Export* then charts domestic prices.
  */
+describe('the delivery basis the rate was quoted on', () => {
+  /*
+   * A rate without its basis can compare two things that are not comparable:
+   * $10/1000 FOB and $10/1000 CIF are different offers. Each document's own
+   * `inco_terms` is read — never a neighbouring document's — so a point says
+   * what *that* document said.
+   */
+  const setInco = (table: string, id: number, terms: string) =>
+    db.prepare(`UPDATE ${table} SET inco_terms = ? WHERE id = ?`).run(terms, id);
+
+  test('each document kind carries its own basis', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const q = quotation(c, '2026-03-01'); setInco('quotations', q, 'FOB Kolkata Port');
+    line('quotation_items', 'quotation_id', q, prod, { price: 14 });
+    const pf = pi(c, '2026-03-02'); setInco('proforma_invoices', pf, 'CIF Mozambique');
+    line('pi_items', 'pi_id', pf, prod, { price: 12 });
+    const o = order(c, '2026-03-03'); setInco('orders', o, 'CFR Nacala');
+    line('order_items', 'order_id', o, prod, { price: 10 });
+
+    assert.deepEqual(
+      pointsOf(prod).map((x) => [x.doc, x.inco_terms]),
+      [['quotation', 'FOB Kolkata Port'], ['proforma', 'CIF Mozambique'], ['order', 'CFR Nacala']],
+      'each point says what its own document said',
+    );
+  });
+
+  test("a document stating none reads blank, never a neighbour's", () => {
+    const c = makeCustomer();
+    const prod = product();
+    const o = order(c, '2026-03-05'); setInco('orders', o, 'FOB Nhava Sheva Port');
+    line('order_items', 'order_id', o, prod, { price: 10 });
+    // The domestic habit: no basis stated at all.
+    line('quotation_items', 'quotation_id', quotation(c, '2026-03-06'), prod, { price: 11 });
+
+    assert.deepEqual(pointsOf(prod).map((x) => x.inco_terms), ['FOB Nhava Sheva Port', '']);
+  });
+
+  test('a weight-billed line carries it too — it never reaches a series', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const q = quotation(c, '2026-03-07'); setInco('quotations', q, 'EX-Works');
+    line('quotation_items', 'quotation_id', q, prod, { price: 90, unit: 'kg' });
+
+    const out = history(prod, {});
+    assert.equal(out.series.length, 0, 'no comparable rate');
+    assert.equal(out.incomparable.length, 1);
+    assert.equal(out.incomparable[0].inco_terms, 'EX-Works');
+  });
+});
+
 describe('one side of the book', () => {
   test('each part follows its own document, and the two sides are every point', () => {
     const c = makeCustomer();

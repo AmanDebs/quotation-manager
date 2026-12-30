@@ -1314,6 +1314,7 @@ function PriceChart({ report, currencies, listUrl }: {
                 <th className="pb-2 pr-3">Document</th>
                 <th className="pb-2 pr-3">Customer</th>
                 <th className="pb-2 pr-3">Country</th>
+                <th className="pb-2 pr-3">INCO Terms</th>
                 <th className="pb-2 pr-3 text-right">Qty</th>
                 <th className="pb-2 text-right">Rate</th>
               </tr>
@@ -1328,6 +1329,9 @@ function PriceChart({ report, currencies, listUrl }: {
                   </td>
                   <td className="py-2 pr-3">{p.customer_name}</td>
                   <td className="py-2 pr-3"><PriceCountry p={p} /></td>
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    {p.inco_terms || <span className="text-slate-300">—</span>}
+                  </td>
                   <td className="py-2 pr-3 text-right tabular-nums">{p.qty == null ? '—' : fmtQty(p.qty)} <span className="text-slate-400">{p.unit}</span></td>
                   <td className="py-2 text-right tabular-nums whitespace-nowrap">
                     {fmtRate(p.unit_price, p.currency)} <span className="text-slate-400">{rateBasis(p.unit)}</span>
@@ -1455,6 +1459,11 @@ function PriceSeriesCards({ series, included, named, listUrl }: {
               <th className="pb-2 pr-3">Document</th>
               <th className="pb-2 pr-3">Customer</th>
               <th className="pb-2 pr-3">Country</th>
+              {/* The basis the rate was quoted on. It sits beside the
+                  destination because the two read together, and before the
+                  rate because it qualifies it: $10/1000 FOB and $10/1000 CIF
+                  are different offers. */}
+              <th className="pb-2 pr-3">INCO Terms</th>
               <th className="pb-2 pr-3">Colour</th>
               <th className="pb-2 pr-3 text-right">Qty</th>
               <th className="pb-2 pr-3 text-right">Rate as quoted</th>
@@ -1475,6 +1484,9 @@ function PriceSeriesCards({ series, included, named, listUrl }: {
                   <Link to={listUrl(`/customers/${p.customer_id}`)} className="hover:underline">{p.customer_name}</Link>
                 </td>
                 <td className="py-2 pr-3"><PriceCountry p={p} /></td>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  {p.inco_terms || <span className="text-slate-300">—</span>}
+                </td>
                 <td className="py-2 pr-3">{p.color || <span className="text-slate-300">—</span>}</td>
                 <td className="py-2 pr-3 text-right tabular-nums whitespace-nowrap">
                   {p.pieces == null ? <span className="text-slate-300">—</span> : <>{fmtQty(p.pieces)} <span className="text-slate-400">pcs</span></>}
