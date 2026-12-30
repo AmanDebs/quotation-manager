@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { LineItem } from '../types';
-import { Button, Input, Select, Textarea, Field, StaticValue, useAnchoredPanel, useReadOnlyFields } from './ui';
+import { Button, Input, SearchSelect, Textarea, Field, StaticValue, useAnchoredPanel, useReadOnlyFields } from './ui';
 import { fmtMoney } from '../lib/format';
 import { linesTotal } from '../lib/pieces';
 
@@ -1068,24 +1068,60 @@ export function ShipToFields({
  * name is no longer in the list has the answer on the row — the `order.batches`
  * call about an uncertified lot, which is drawn disabled with the reason rather
  * than left out.
+ *
+ * **It is a `SearchSelect`, not a native `<select>`** (2026-12-30, the client
+ * with the dropdown open on a new sales order: *"Improve search in this, let
+ * me type"*). The book is 820 customers since the import, and a native select
+ * only jumps by first letter — so finding *Olam Agro India* meant holding `o`
+ * and reading past every other name that begins with it. This is the second
+ * list in the app long enough to need looking through rather than picked from,
+ * which is what that control was written for; the sentence in its own notes
+ * calling the catalogue the only one is corrected there.
+ *
+ * **The country stays in the label and the city becomes the hint.** The label
+ * is what a locked document prints, so moving the country out of it would
+ * quietly drop a fact from every read-only quotation — and the city is what
+ * actually tells two branches of one group apart on a book where nearly every
+ * row reads *(India)*. The GSTIN is matched and never drawn, the way the
+ * catalogue matches an HSN code: it is the other thing a customer is looked up
+ * by, and a column of registration numbers would be noise.
+ *
+ * **There is no blank row.** The native select carried one, as its placeholder
+ * — but a customer is mandatory on all six documents and `raiseForError`
+ * refuses a save without one, so an entry meaning *nobody* would be a control
+ * that can only ever produce a refusal. The placeholder is still shown while
+ * nothing is chosen.
  */
 export function CustomerSelect({ value, onChange, disabled, customers, placeholder = 'Select customer…' }: {
   value: number | '';
   onChange: (id: number | '') => void;
   disabled?: boolean;
   /** The whole book, including disabled rows — `lib/useCustomerBook.ts`. */
-  customers: { id: number; name: string; country: string; active?: number }[];
+  customers: { id: number; name: string; country: string; city?: string; gstin?: string; active?: number }[];
   placeholder?: string;
 }) {
-  const offered = customers.filter((c) => c.active !== 0 || Number(c.id) === Number(value));
+  /*
+   * Memoised on the book rather than rebuilt per render: `SearchSelect`
+   * filters inside a `useMemo` of its own keyed on this array, so a fresh
+   * identity on every keystroke elsewhere in the form would re-filter all 820
+   * rows for nothing.
+   */
+  const options = useMemo(() => customers
+    .filter((c) => c.active !== 0 || Number(c.id) === Number(value))
+    .map((c) => ({
+      value: String(c.id),
+      label: `${c.name} (${c.country})${c.active === 0 ? ' — disabled' : ''}`,
+      hint: (c.city ?? '').trim(),
+      keywords: (c.gstin ?? '').trim(),
+    })), [customers, value]);
+
   return (
-    <Select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : '')}>
-      <option value="">{placeholder}</option>
-      {offered.map((c) => (
-        <option key={c.id} value={c.id}>
-          {c.name} ({c.country}){c.active === 0 ? ' — disabled' : ''}
-        </option>
-      ))}
-    </Select>
+    <SearchSelect
+      value={String(value)}
+      onChange={(v) => onChange(v ? Number(v) : '')}
+      options={options}
+      placeholder={placeholder}
+      disabled={disabled}
+    />
   );
 }

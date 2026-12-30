@@ -296,10 +296,12 @@ export interface SearchOption {
  *
  * A native `<select>` only jumps by first letter, which is fine for six
  * currencies and useless for a catalogue of several hundred preforms whose
- * names all begin with a number. This is the one control in the app where the
- * list is long enough to need looking through rather than picked from.
+ * names all begin with a number — or for the customer book, which runs to
+ * hundreds of names (2026-12-30, the client with that dropdown open:
+ * *"Improve search in this, let me type"*). It is the control for any list
+ * long enough to be looked through rather than picked from.
  *
- * Two things it has to get right.
+ * Three things it has to get right.
  *
  * **The panel is a portal on `<body>`.** Its first caller is the line-items
  * editor, whose table sits in an `overflow-x-auto` wrapper — and a scroll
@@ -313,6 +315,14 @@ export interface SearchOption {
  * entries are *custom* and *charge* — they answer "is this goods at all?",
  * which is not a thing anybody searches for by name, and losing them mid-search
  * would make the search a trap.
+ *
+ * **The value is carried by a hidden input of its own.** `Field` marks a
+ * mandatory field blank by taking the first input inside it and reading
+ * `.value` after every render — and the box below holds what is being *typed*
+ * while the panel is open, so without this, clicking into a filled picker
+ * would paint it rose for as long as the list was open. A combobox has two
+ * values, the choice and the search; this is the one anything reading the DOM
+ * should find.
  *
  * Read-only collapses to the chosen label, like every other control here.
  */
@@ -376,6 +386,9 @@ export function SearchSelect({
 
   return (
     <div ref={anchor} className={`relative ${className}`}>
+      {/* The choice, for anything reading this control from the DOM. First in
+          document order, so it is the one `querySelector` finds. */}
+      <input type="hidden" value={selected?.label ?? ''} readOnly />
       <input
         type="text"
         role="combobox"
@@ -387,6 +400,12 @@ export function SearchSelect({
         placeholder={open || !selected ? placeholder : ''}
         onChange={(e) => { setQuery(e.target.value); setActive(0); if (!open) setOpen(true); }}
         onFocus={start}
+        // A click on a box that already has focus fires no `focus` event, so
+        // without this the list could not be opened a second time: choose a
+        // customer, click the box to change it, and nothing happens. Only
+        // while closed — clicking into the text to move the caret must not
+        // throw away what is being typed.
+        onMouseDown={() => { if (!open) start(); }}
         onKeyDown={onKey}
         className={fieldClass('w-full', 'cursor-pointer px-2 pr-6')}
       />
