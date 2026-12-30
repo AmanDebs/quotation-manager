@@ -69,6 +69,14 @@ export interface PricePoint {
   /** Which fact answered: the document's destination, or the buyer's country. */
   country_from: 'destination' | 'customer' | '';
   /**
+   * The earlier stages of this deal that said the same price, folded into
+   * this row — empty on all but a carried-forward rate. Named rather than
+   * dropped: it is one price, and which documents carried it is still a fact.
+   */
+  also: { doc: BookDoc; number: string; date: string }[];
+  /** Which negotiation this document belongs to; the fold's own key. */
+  chain: string;
+  /**
    * The delivery basis the rate was quoted on — the document's own
    * `inco_terms`. Part of the price rather than decoration: $10/1000 FOB and
    * $10/1000 CIF are different offers, so a history without it can compare
@@ -145,6 +153,7 @@ interface Row {
   doc: BookDoc; doc_id: number; number: string; date: string;
   customer_id: number; customer_name: string; status: string; live: number;
   customer_country: string; destination: string;
+  chain: string; line_id: number;
   currency: string; inco_terms: string; color: string; unit: string;
   qty: number | null; total_pcs: number | null;
   unit_price: number; amount: number;
@@ -165,8 +174,9 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
   const sql: string[] = [];
   const params: unknown[] = [];
 
-  const head = (doc: BookDoc, alias: string, status: string, live: string) => `
+  const head = (doc: BookDoc, alias: string, status: string, live: string, chain: string) => `
     SELECT '${doc}' AS doc, ${alias}.id AS doc_id, ${alias}.number AS number, ${alias}.date AS date,
+           ${chain} AS chain, it.id AS line_id,
            ${alias}.customer_id AS customer_id, COALESCE(c.name, '') AS customer_name,
            COALESCE(c.country, '') AS customer_country, ${destSql(doc, alias)} AS destination,
            ${status} AS status, ${live} AS live, ${alias}.currency AS currency,
@@ -197,8 +207,24 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
        AND it.product_id = ?${narrow}`;
   };
 
+  /*
+   * **Which deal a document belongs to.** One negotiation reaches this report
+   * up to three times — quoted, then proforma'd, then ordered — and the same
+   * rate restated at the next stage is one price rather than three, so the
+   * stages have to be recognisable as one.
+   *
+   * The links already exist and each kind reaches the deal differently: an
+   * order prefilled from a proforma inherits that proforma's `quotation_id`
+   * (`routes/orders.ts`), and where there was no quotation at all the
+   * proforma's own `order_id` back-pointer is what joins the two. A document
+   * that is nobody's downstream is its own chain, so a key is never shared by
+   * accident.
+   */
   if (docs.includes('order')) {
-    sql.push(head('order', 'o', 'o.status', `CASE WHEN o.status <> 'cancelled' THEN 1 ELSE 0 END`)
+    const chain = `COALESCE('q' || o.quotation_id,
+      'p' || (SELECT p2.id FROM proforma_invoices p2 WHERE p2.order_id = o.id LIMIT 1),
+      'o' || o.id)`;
+    sql.push(head('order', 'o', 'o.status', `CASE WHEN o.status <> 'cancelled' THEN 1 ELSE 0 END`, chain)
       + tail('order_items', 'order_id', 'orders', 'o'));
   }
   if (docs.includes('proforma')) {
@@ -206,7 +232,8 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
     // means by it — a second reading of the same dates is how two screens
     // come to disagree about which offers lapsed.
     const st = statusSqlFor('pi');
-    sql.push(head('proforma', 'pi', st, `CASE WHEN pi.status <> 'cancelled' AND ${st} <> 'expired' THEN 1 ELSE 0 END`)
+    sql.push(head('proforma', 'pi', st, `CASE WHEN pi.status <> 'cancelled' AND ${st} <> 'expired' THEN 1 ELSE 0 END`,
+      `COALESCE('q' || pi.quotation_id, 'p' || pi.id)`)
       + tail('pi_items', 'pi_id', 'proforma_invoices', 'pi'));
   }
   if (docs.includes('quotation')) {
@@ -214,10 +241,86 @@ function parts(docs: BookDoc[], productId: number, f: ReportFilter): { sql: stri
     // was offered, so it is kept and marked rather than left out.
     sql.push(head('quotation', 'q',
       `CASE WHEN q.superseded_by IS NOT NULL THEN 'superseded' ELSE q.status END`,
-      `CASE WHEN q.superseded_by IS NULL AND q.status NOT IN ('rejected', 'expired') THEN 1 ELSE 0 END`)
+      `CASE WHEN q.superseded_by IS NULL AND q.status NOT IN ('rejected', 'expired') THEN 1 ELSE 0 END`,
+      `'q' || q.id`)
       + tail('quotation_items', 'quotation_id', 'quotations', 'q'));
   }
   return { sql, params };
+}
+
+/**
+ * **One negotiation is one price, however many documents restated it.**
+ *
+ * A deal reaches this report up to three times — quoted, proforma'd, ordered
+ * — and where the rate never moved those are the same entry three times
+ * over: the chart plots one price as three points and the summary counts it
+ * three times. So within one chain a stage that says exactly what an earlier
+ * stage said is folded into it.
+ *
+ * **It never hides a price that differs**, which is the whole of what makes
+ * it safe: quoted at ₹14 and ordered at ₹12 is two entries, and that
+ * movement is the thing a price history exists to show. The identity is the
+ * rate, its basis and the colour — not the quantity, which is context the
+ * surviving row carries rather than a second price.
+ *
+ * **The furthest stage survives**, because it is the one that says what
+ * happened: an order's status reads *completed* where its quotation reads
+ * *accepted*, and a price that reached an order is a price somebody paid
+ * rather than one offered. The stages folded in are named on the row, so
+ * nothing is lost — only un-repeated.
+ */
+const STAGE: Record<BookDoc, number> = { quotation: 0, proforma: 1, order: 2 };
+
+function collapseChains(points: PricePoint[]): PricePoint[] {
+  // Rate, basis and colour: what decides the price point. A rate stated per
+  // piece and the same money per 1000 are one price, so the normalised figure
+  // keys it where there is one.
+  const rate = (p: PricePoint) =>
+    `${p.color}|${p.per1000 == null ? `${p.unit_price}@${p.unit}` : p.per1000}`;
+
+  /*
+   * **A document's own lines are never restatements of each other**, which is
+   * what the occurrence index is for: one order can carry the same product
+   * twice at one rate, and those are two entries however the chain reads.
+   * So the k-th line at a rate folds onto the k-th at the next stage — the
+   * chain's index rule, applied to a price.
+   */
+  const seen = new Map<string, number>();
+  const keyOf = new Map<PricePoint, string>();
+  for (const p of points) {
+    const within = `${p.doc}:${p.doc_id}|${rate(p)}`;
+    const nth = seen.get(within) ?? 0;
+    seen.set(within, nth + 1);
+    keyOf.set(p, `${p.chain}|${rate(p)}|${nth}`);
+  }
+  const key = (p: PricePoint) => keyOf.get(p)!;
+
+  const best = new Map<string, PricePoint>();
+  const folded = new Map<string, PricePoint[]>();
+  for (const p of points) {
+    const k = key(p);
+    const held = best.get(k);
+    if (!held) { best.set(k, p); folded.set(k, []); continue; }
+    // Furthest stage wins; a tie goes to the later document, which is a total
+    // ordering, so which row survives is a fact rather than a coincidence.
+    const better = STAGE[p.doc] !== STAGE[held.doc]
+      ? STAGE[p.doc] > STAGE[held.doc]
+      : (p.date === held.date ? p.doc_id > held.doc_id : p.date > held.date);
+    const list = folded.get(k)!;
+    if (better) { list.push(held); best.set(k, p); } else { list.push(p); }
+  }
+
+  // Original order preserved: the caller sorted by date, and a fold must not
+  // reshuffle what is left.
+  const keep = new Set([...best.values()]);
+  return points.filter((p) => keep.has(p)).map((p) => {
+    const list = folded.get(key(p)) ?? [];
+    return list.length
+      ? { ...p, also: list
+          .sort((a, b) => STAGE[a.doc] - STAGE[b.doc])
+          .map((o) => ({ doc: o.doc, number: o.number, date: o.date })) }
+      : p;
+  });
 }
 
 /** The rate per 1000 pieces, or null on a basis with no piece count. */
@@ -268,12 +371,15 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
 
   const sql = `SELECT * FROM (${built.sql.join(' UNION ALL ')}) h`
     + (where.length ? ` WHERE ${where.join(' AND ')}` : '')
-    + ' ORDER BY h.date, h.doc_id';
+    // A total ordering: without the line a document's own lines come back
+    // in no stated order, which the fold below counts occurrences in.
+    + ' ORDER BY h.date, h.doc_id, h.line_id';
 
   const rows = db.prepare(sql).all(...(params as never[])) as unknown as Row[];
 
   const byCurrency = new Map<string, PricePoint[]>();
   const incomparable: PricePoint[] = [];
+  const kept: PricePoint[] = [];
   const seen = new Set<string>();
   const want = String(q.country ?? '').trim();
 
@@ -289,6 +395,8 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
       status: String(r.status ?? ''),
       live: Number(r.live) === 1,
       currency: String(r.currency ?? ''),
+      chain: String(r.chain ?? ''),
+      also: [],
       inco_terms: String(r.inco_terms ?? ''),
       color: String(r.color ?? ''),
       qty: r.qty == null ? null : Number(r.qty),
@@ -303,6 +411,16 @@ export function priceHistory(f: ReportFilter, q: PriceQuery): PriceHistory {
     // never reaches a series, still contributes its destination.
     seen.add(point.country);
     if (want && point.country !== want) continue;
+    kept.push(point);
+  }
+
+  /*
+   * Folded **before** anything is partitioned or counted, so the chart, the
+   * weight-basis list and every figure over them — first, last, lowest,
+   * highest and the number of points — all describe prices rather than
+   * documents. Counted after, one deal recorded three times reads as three.
+   */
+  for (const point of collapseChains(kept)) {
     if (point.per1000 == null) { incomparable.push(point); continue; }
     const list = byCurrency.get(point.currency);
     if (list) list.push(point); else byCurrency.set(point.currency, [point]);

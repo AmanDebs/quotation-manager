@@ -1240,6 +1240,26 @@ function PriceDot(props: { cx?: number; cy?: number; payload?: PricePoint }) {
  * buyer's registered country, and a bare country name there would read as a
  * shipment to somewhere it may never go.
  */
+/**
+ * The earlier stages of this deal that said the same price, folded into this
+ * row. Drawn only where there are any, so the ordinary row is unchanged —
+ * and named on hover rather than in a column, since on a book where a rate is
+ * usually carried forward a column of document numbers would be wider than
+ * the price it annotates.
+ */
+function AlsoMark({ p }: { p: PricePoint }) {
+  if (!p.also?.length) return null;
+  const said = p.also.map((a) => `${PRICE_DOC_LABEL[a.doc]} ${a.number} · ${fmtDate(a.date)}`).join('\n');
+  return (
+    <span
+      className="ml-1.5 cursor-help rounded bg-slate-100 px-1 text-[10px] text-slate-500 ring-1 ring-slate-200"
+      title={`The same price was carried forward from:\n${said}`}
+    >
+      +{p.also.length}
+    </span>
+  );
+}
+
 function PriceCountry({ p }: { p: PricePoint }) {
   return (
     <span title={p.country_from === 'destination'
@@ -1326,6 +1346,7 @@ function PriceChart({ report, currencies, listUrl }: {
                   <td className="py-2 pr-3 whitespace-nowrap">
                     <Link to={`${PRICE_DOC_PATH[p.doc]}/${p.doc_id}`} className="text-brand-600 hover:underline">{p.number}</Link>
                     <span className="ml-1 text-slate-400">{PRICE_DOC_LABEL[p.doc]}</span>
+                    <AlsoMark p={p} />
                   </td>
                   <td className="py-2 pr-3">{p.customer_name}</td>
                   <td className="py-2 pr-3"><PriceCountry p={p} /></td>
@@ -1479,6 +1500,7 @@ function PriceSeriesCards({ series, included, named, listUrl }: {
                   <span className="mr-1.5 inline-block h-2 w-2 rounded-full align-middle" style={{ background: DOC_TINT[p.doc] }} />
                   <Link to={`${PRICE_DOC_PATH[p.doc]}/${p.doc_id}`} className="text-brand-600 hover:underline">{p.number}</Link>
                   <span className="ml-1 text-slate-400">{PRICE_DOC_LABEL[p.doc]}</span>
+                  <AlsoMark p={p} />
                 </td>
                 <td className="py-2 pr-3">
                   <Link to={listUrl(`/customers/${p.customer_id}`)} className="hover:underline">{p.customer_name}</Link>

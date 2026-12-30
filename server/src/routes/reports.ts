@@ -434,6 +434,11 @@ reportsRouter.get('/price-history/export', (req: AuthedRequest, res) => {
     // The basis the rate was quoted on — beside the destination, since the
     // two read together, and before the rate it qualifies.
     { header: 'INCO Terms', value: (r) => String(r.inco_terms ?? '') },
+    // The earlier stages of the same deal that said the same price. On screen
+    // they are a hover; in a file there is nothing to hover, so they are a
+    // column — and the file then holds exactly what the table holds.
+    { header: 'Also recorded as', value: (r) => (Array.isArray(r.also) ? r.also : [])
+      .map((a) => String((a as { number?: string }).number ?? '')).join(', ') },
     { header: 'Product', value: (r) => String(r.product ?? '') },
     { header: 'Colour', value: (r) => String(r.color ?? '') },
     { header: 'Qty', value: (r) => (r.qty == null ? '' : Number(r.qty)), type: 'number' },

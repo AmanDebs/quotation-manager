@@ -137,13 +137,20 @@ describe('the price history of a product', () => {
   });
 
   /** A booked proforma is a price that really was agreed — the sales book's `order_id` rule does not apply. */
+  /*
+   * The departure from `bookReport`, which drops a proforma the moment it is
+   * booked. Here it is a real price that was agreed, so booking never
+   * excludes it — priced at 35 and ordered at 40, both are entries. (It *is*
+   * folded where the rate did not move; that is `one negotiation is one
+   * price` below, and a different rule from exclusion.)
+   */
   test('a proforma that has been booked is still part of the history', () => {
     const c = makeCustomer();
     const p = product();
     const o = order(c, '2026-02-01');
     line('order_items', 'order_id', o, p, { price: 40 });
-    line('pi_items', 'pi_id', pi(c, '2026-01-01', { orderId: o }), p, { price: 40 });
-    assert.deepEqual(pointsOf(p).map((x) => x.doc), ['proforma', 'order']);
+    line('pi_items', 'pi_id', pi(c, '2026-01-01', { orderId: o }), p, { price: 35 });
+    assert.deepEqual(pointsOf(p).map((x) => [x.doc, x.per1000]), [['proforma', 35], ['order', 40]]);
   });
 
   test('a lapsed proforma is kept and marked, by the proforma list’s own reading', () => {
@@ -284,6 +291,124 @@ describe('the price history of a product', () => {
  * applied to the first part of a three-part union leaves the other two whole,
  * and *Export* then charts domestic prices.
  */
+describe('one negotiation is one price', () => {
+  /*
+   * The defect this group exists for: a deal quoted, proforma'd and ordered
+   * at the same rate reached the report three times, so the chart plotted one
+   * price as three points and the summary counted it three times.
+   */
+  const chain = (c: number, prod: number, rates: { q: number; pf: number; so: number }) => {
+    const q = quotation(c, '2026-09-16', { status: 'accepted' });
+    line('quotation_items', 'quotation_id', q, prod, { price: rates.q });
+    const pf = pi(c, '2026-09-16');
+    db.prepare('UPDATE proforma_invoices SET quotation_id = ? WHERE id = ?').run(q, pf);
+    line('pi_items', 'pi_id', pf, prod, { price: rates.pf });
+    const o = order(c, '2026-09-16', { status: 'completed' });
+    db.prepare('UPDATE orders SET quotation_id = ? WHERE id = ?').run(q, o);
+    line('order_items', 'order_id', o, prod, { price: rates.so });
+    return { q, pf, o };
+  };
+
+  test('a rate carried through the chain unchanged is one entry', () => {
+    const c = makeCustomer();
+    const prod = product();
+    chain(c, prod, { q: 12, pf: 12, so: 12 });
+    const got = pointsOf(prod);
+    assert.equal(got.length, 1, 'one price, not three documents');
+    assert.equal(got[0].doc, 'order', 'the furthest stage survives');
+    assert.equal(got[0].status, 'completed', 'so the status says what happened');
+    assert.deepEqual(got[0].also.map((a) => a.doc), ['quotation', 'proforma'], 'and names what it folded');
+  });
+
+  test('a rate that moved along the chain is kept at every figure', () => {
+    const c = makeCustomer();
+    const prod = product();
+    chain(c, prod, { q: 14, pf: 12, so: 12 });
+    const got = pointsOf(prod);
+    assert.deepEqual(got.map((x) => [x.doc, x.per1000]), [['quotation', 14], ['order', 12]],
+      'the movement is the thing a price history exists to show');
+    assert.deepEqual(got[1].also.map((a) => a.doc), ['proforma']);
+  });
+
+  test('two separate deals at the same price are two entries', () => {
+    const c = makeCustomer();
+    const prod = product();
+    line('quotation_items', 'quotation_id', quotation(c, '2026-09-16'), prod, { price: 12 });
+    line('quotation_items', 'quotation_id', quotation(c, '2026-09-18'), prod, { price: 12 });
+    assert.equal(pointsOf(prod).length, 2, 'nobody linked them, so they are two offers');
+  });
+
+  test('two colours in one chain are two entries', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const q = quotation(c, '2026-09-16');
+    line('quotation_items', 'quotation_id', q, prod, { price: 12, color: 'Red' });
+    const pf = pi(c, '2026-09-16');
+    db.prepare('UPDATE proforma_invoices SET quotation_id = ? WHERE id = ?').run(q, pf);
+    line('pi_items', 'pi_id', pf, prod, { price: 12, color: 'Black' });
+    assert.deepEqual(pointsOf(prod).map((x) => x.color).sort(), ['Black', 'Red']);
+  });
+
+  test('a quotation that never became anything keeps its own row', () => {
+    const c = makeCustomer();
+    const prod = product();
+    line('quotation_items', 'quotation_id', quotation(c, '2026-09-16', { status: 'rejected' }), prod, { price: 12 });
+    const got = pointsOf(prod);
+    assert.deepEqual(got.map((x) => [x.doc, x.live]), [['quotation', false]]);
+    assert.deepEqual(got[0].also, []);
+  });
+
+  test('an order booked from a proforma with no quotation still folds', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const o = order(c, '2026-09-16', { status: 'completed' });
+    line('order_items', 'order_id', o, prod, { price: 12 });
+    const pf = pi(c, '2026-09-16', { orderId: o });
+    line('pi_items', 'pi_id', pf, prod, { price: 12 });
+    const got = pointsOf(prod);
+    assert.equal(got.length, 1, 'the back-pointer is what joins them');
+    assert.equal(got[0].doc, 'order');
+  });
+
+  test('the quantity is context, not a second price', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const q = quotation(c, '2026-09-16');
+    line('quotation_items', 'quotation_id', q, prod, { price: 12, qty: 1000 });
+    const o = order(c, '2026-09-20', { status: 'completed' });
+    db.prepare('UPDATE orders SET quotation_id = ? WHERE id = ?').run(q, o);
+    line('order_items', 'order_id', o, prod, { price: 12, qty: 900 });
+    const got = pointsOf(prod);
+    assert.equal(got.length, 1, 'the buyer ordered less at the same rate');
+    assert.equal(got[0].qty, 900, 'and the surviving row carries what was ordered');
+  });
+
+  test('the figures over the chart count prices, not documents', () => {
+    const c = makeCustomer();
+    const prod = product();
+    chain(c, prod, { q: 12, pf: 12, so: 12 });
+    const out = history(prod, {});
+    assert.equal(out.series.length, 1);
+    assert.equal(out.series[0].points.length, 1, 'one point, where it read three');
+    assert.equal(out.series[0].first, 12);
+    assert.equal(out.series[0].last, 12);
+    assert.equal(out.series[0].change_pct, 0);
+  });
+
+  test('a weight-billed chain folds too', () => {
+    const c = makeCustomer();
+    const prod = product();
+    const q = quotation(c, '2026-09-16');
+    line('quotation_items', 'quotation_id', q, prod, { price: 90, unit: 'kg' });
+    const pf = pi(c, '2026-09-16');
+    db.prepare('UPDATE proforma_invoices SET quotation_id = ? WHERE id = ?').run(q, pf);
+    line('pi_items', 'pi_id', pf, prod, { price: 90, unit: 'kg' });
+    const out = history(prod, {});
+    assert.equal(out.incomparable.length, 1);
+    assert.equal(out.incomparable[0].doc, 'proforma');
+  });
+});
+
 describe('the delivery basis the rate was quoted on', () => {
   /*
    * A rate without its basis can compare two things that are not comparable:

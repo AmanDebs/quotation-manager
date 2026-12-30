@@ -2234,6 +2234,11 @@ export interface PricePoint {
   country: string;
   /** Which of the two answered, so one is never read as the other. */
   country_from: 'destination' | 'customer' | '';
+  /**
+   * Earlier stages of the same deal that said the same price, folded into
+   * this row — empty unless a rate was carried forward unchanged.
+   */
+  also: { doc: BookDoc; number: string; date: string }[];
   /** The delivery basis the rate was quoted on; blank where none is stated. */
   inco_terms: string;
   qty: number | null;
